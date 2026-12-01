@@ -205,7 +205,7 @@ struct Engine::Impl {
 
     id<MTLBuffer> b_emb, b_cur, b_inpSA, b_in[3], b_x, b_q, b_k, b_v, b_kpre, b_vpre, b_r, b_sink, b_dk, b_dv, b_att, b_gate,
                   b_o, b_ffn_inp, b_router, b_ids, b_xg, b_gu, b_h, b_y, b_rows, b_wt, b_rscale, b_src, b_moe, b_msg, b_g, b_gd,
-                  b_gain, b_forget, b_arena, b_idx, b_mixq, b_logits, b_prelude,
+                  b_g_c3, b_gd_c3, b_gain, b_forget, b_arena, b_idx, b_mixq, b_logits, b_prelude,
                   b_slot_tbl, b_gu_sc, b_dn_sc, b_probs_b, b_hit_log, b_miss_log,
                   b_hist_trace, b_u_slots, b_u_rsc, b_u_mask, b_u_count, b_tok_u, b_tok_wt;
     bool verify_mode = false;
@@ -772,6 +772,7 @@ struct Engine::Impl {
         b_ids = f(N_SLOT * N_USED); b_xg = f(T * N_USED * N_EMBD); b_gu = f(T * N_USED * 2 * N_FF); b_h = f(T * N_USED * N_FF);
         b_y = f(T * N_USED * N_EMBD); b_rows = f(n_slot_t * N_USED); b_wt = f(n_slot_t * N_USED); b_rscale = f(n_slot_t * N_USED); b_src = f(T * N_USED);
         b_moe = f(T * N_EMBD); b_msg = f(4 * T * N_EMBD); b_g = f(T * 2 * N_EMBD); b_gd = f(T * 64);
+        b_g_c3 = f(3 * 8 * 2 * N_EMBD); b_gd_c3 = f(3 * 8 * 64);
         b_gain = f(T * N_EMBD); b_forget = f(T * N_EMBD);
         b_arena = f((size_t) ARENA_ROWS * T * N_EMBD); b_idx = f(16 * 16); b_mixq = f(4 * T * N_EMBD);
         b_logits = f(8 * n_vocab_pad); b_prelude = f(T * N_EMBD);
@@ -1093,6 +1094,7 @@ struct Engine::Impl {
     bool fused_moe = !getenv("INK_FUSED_MOE") || atoi(getenv("INK_FUSED_MOE")) != 0;
     int  fused_dn  = getenv("INK_FUSED_DN") ? atoi(getenv("INK_FUSED_DN")) : 1;
     int  xxs_mode  = getenv("INK_XXS_MODE") ? atoi(getenv("INK_XXS_MODE")) : 0;
+    bool fused_dense = !getenv("INK_FUSED_DENSE") || atoi(getenv("INK_FUSED_DENSE")) != 0;
     bool gpu_route = getenv("INK_GPU_ROUTE") && atoi(getenv("INK_GPU_ROUTE")) != 0;
     bool gpu_route_active = false;
     size_t defer_queue_max = getenv("INK_DEFER_Q") ? (size_t) atoi(getenv("INK_DEFER_Q")) : 48;
@@ -1132,12 +1134,46 @@ struct Engine::Impl {
         return r;
     }
 
+    void ctrl_down_dispatch(const Wt & w, id<MTLBuffer> gb, size_t goff, id<MTLBuffer> gdb, size_t gdoff, int T) {
+        if (T == 1 && w.type == GGML_TYPE_Q4_0) {
+            struct { int32_t ne00, ne01; uint64_t nb01; } a = {(int32_t) w.ne[0], (int32_t) w.ne[1], ggml_row_size(w.type, w.ne[0])};
+            [enc setComputePipelineState:pipe("ink_ctrl_down_q4_0")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:res offset:w.off atIndex:1];
+            [enc setBuffer:gb offset:goff atIndex:2];
+            [enc setBuffer:gdb offset:gdoff atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((w.ne[1] + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        } else if (T == 1) {
+            mv(enc, w.type, w.ne[0], w.ne[1], res, w.off, gb, goff, gdb, gdoff);
+        } else {
+            mv_batch_ggml(enc, w.type, w.ne[0], w.ne[1], res, w.off, gb, goff, T, gdb, gdoff);
+        }
+    }
+    void ctrl_up_mix_dispatch(const Wt & wg, const Wt & wf, id<MTLBuffer> gdb, size_t gdoff, size_t msg_off, id<MTLBuffer> xb, int T) {
+        struct { int32_t ne01, T; uint64_t nb01; } a = {(int32_t) wg.ne[1], T, ggml_row_size(wg.type, wg.ne[0])};
+        [enc setComputePipelineState:pipe(wg.type == GGML_TYPE_Q4_0 ? "ink_ctrl_up_mix_q4_0" : "ink_ctrl_up_mix_f16")];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        [enc setBuffer:res offset:wg.off atIndex:1];
+        [enc setBuffer:res offset:wf.off atIndex:2];
+        [enc setBuffer:gdb offset:gdoff atIndex:3];
+        [enc setBuffer:b_msg offset:msg_off atIndex:4];
+        [enc setBuffer:xb offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((wg.ne[1] + 255) / 256, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
     // loop control: x = x - tanh(forget)*x + tanh(gain)*message[c]
     void control(const Layer & l, int c, id<MTLBuffer> xb, int T) {
         const size_t msg_off = (size_t) c * T * N_EMBD * 4;
         rmsnorm(enc, xb, 0, nullptr, 0, b_g, 0, N_EMBD, T, 1e-6f, 2 * N_EMBD);
         rmsnorm(enc, b_msg, msg_off, nullptr, 0, b_g, N_EMBD * 4, N_EMBD, T, 1e-6f, 2 * N_EMBD);
         bar();
+        if (T <= 8 && fused_dense && (l.ctrl_gain[c].type == GGML_TYPE_Q4_0 || l.ctrl_gain[c].type == GGML_TYPE_F16)) {
+            ctrl_down_dispatch(l.ctrl_down[c], b_g, 0, b_gd, 0, T);
+            bar();
+            ctrl_up_mix_dispatch(l.ctrl_gain[c], l.ctrl_forget[c], b_gd, 0, msg_off, xb, T);
+            bar();
+            return;
+        }
         proj(enc, l.ctrl_down[c], b_g, T, b_gd);
         bar();
         proj(enc, l.ctrl_gain[c], b_gd, T, b_gain);
@@ -1149,6 +1185,29 @@ struct Engine::Impl {
         [enc setBuffer:xb offset:0 atIndex:1]; [enc setBuffer:b_msg offset:msg_off atIndex:2];
         [enc setBuffer:b_gain offset:0 atIndex:3]; [enc setBuffer:b_forget offset:0 atIndex:4]; [enc setBuffer:xb offset:0 atIndex:5];
         [enc dispatchThreads:MTLSizeMake(a.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+    }
+
+    // Concurrent loop control for c=0,1,2 (Q, K, V): collapses 12 barriers -> 3 barriers and triples GPU occupancy!
+    void control_batch3(const Layer & l, id<MTLBuffer> in[3], int T) {
+        for (int c = 0; c < 3; ++c) {
+            const size_t msg_off = (size_t) c * T * N_EMBD * 4;
+            const size_t g_off   = (size_t) c * T * 2 * N_EMBD * 4;
+            rmsnorm(enc, in[c], 0, nullptr, 0, b_g_c3, g_off, N_EMBD, T, 1e-6f, 2 * N_EMBD);
+            rmsnorm(enc, b_msg, msg_off, nullptr, 0, b_g_c3, g_off + N_EMBD * 4, N_EMBD, T, 1e-6f, 2 * N_EMBD);
+        }
+        bar();
+        for (int c = 0; c < 3; ++c) {
+            const size_t g_off  = (size_t) c * T * 2 * N_EMBD * 4;
+            const size_t gd_off = (size_t) c * T * 64 * 4;
+            ctrl_down_dispatch(l.ctrl_down[c], b_g_c3, g_off, b_gd_c3, gd_off, T);
+        }
+        bar();
+        for (int c = 0; c < 3; ++c) {
+            const size_t msg_off = (size_t) c * T * N_EMBD * 4;
+            const size_t gd_off  = (size_t) c * T * 64 * 4;
+            ctrl_up_mix_dispatch(l.ctrl_gain[c], l.ctrl_forget[c], b_gd_c3, gd_off, msg_off, in[c], T);
+        }
         bar();
     }
 
@@ -1181,7 +1240,11 @@ struct Engine::Impl {
             std::vector<int> stt = *bank; stt.push_back(bank_out);
             mix(enc, stt, res, l.msg_query.off, 4, T, b_msg, 1);
             bar();
-            for (int j = 0; j < 3; ++j) control(l, j, in[j], T);
+            if (T <= 8 && fused_dense && (l.ctrl_gain[0].type == GGML_TYPE_Q4_0 || l.ctrl_gain[0].type == GGML_TYPE_F16)) {
+                control_batch3(l, in, T);
+            } else {
+                for (int j = 0; j < 3; ++j) control(l, j, in[j], T);
+            }
         }
         tag("norms");
         if (swa) {
@@ -1202,32 +1265,86 @@ struct Engine::Impl {
         proj(enc, l.wgate, in[0], T, b_gate);
         if (!swa) { proj(enc, l.k_conv_proj, in[1], T, b_dk); proj(enc, l.v_conv_proj, in[2], T, b_dv); }
         bar();
-        tag("conv_kv");
-        conv(enc, b_kpre, l.k_conv, swa ? nil : b_dk, swa ? 0 : N_HEAD_KV, il, OFF_K, KV_W, T, b_k);
-        conv(enc, b_vpre, l.v_conv, swa ? nil : b_dv, swa ? 0 : N_HEAD_KV, il, OFF_V, KV_W, T, b_v);
-        bar();
-        tag("clip_norm");
-        l2clip(enc, b_q, &l.q_clip, N_HEAD, HEAD_DIM, T * N_HEAD, qk_clip);
-        l2clip(enc, b_k, nullptr, 0, HEAD_DIM, T * N_HEAD_KV, qk_clip);
-        rmsnorm(enc, b_v, 0, nullptr, 0, b_v, 0, HEAD_DIM, T * N_HEAD_KV, eps);
-        l2clip(enc, b_r, &l.rel_clip, N_HEAD, N_REL, T * N_HEAD, rel_clip);
-        bar();
-        if (!swa) {
-            ew(enc, "ink_scale_tau", {T * N_Q, log_alpha, (float) pos0, N_Q, log_floor}, {b_q});
-            ew(enc, "ink_scale_tau", {T * N_REL * N_HEAD, log_alpha, (float) pos0, N_REL * N_HEAD, log_floor}, {b_r});
+        const int rg = swa ? ring : 0;
+        if (T <= 8 && !dump && fused_dense) {
+            tag("conv_kv");
+            const float eff_alpha = swa ? 0.0f : log_alpha;
+            {
+                struct { int32_t n, nrows; float eps; int32_t has_w, w_rows; float log_alpha, pos0; int32_t log_floor, n_heads_row; } a =
+                    {HEAD_DIM, T * N_HEAD, qk_clip, 1, N_HEAD, eff_alpha, (float) pos0, log_floor, N_HEAD};
+                [enc setComputePipelineState:pipe("ink_l2clip_tau")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:b_q offset:0 atIndex:1];
+                [enc setBuffer:res offset:l.q_clip.off atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(T * N_HEAD, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            {
+                struct { int32_t n, nrows; float eps; int32_t has_w, w_rows; float log_alpha, pos0; int32_t log_floor, n_heads_row; } a =
+                    {N_REL, T * N_HEAD, rel_clip, 1, N_HEAD, eff_alpha, (float) pos0, log_floor, N_HEAD};
+                [enc setComputePipelineState:pipe("ink_l2clip_tau")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:b_r offset:0 atIndex:1];
+                [enc setBuffer:res offset:l.rel_clip.off atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(T * N_HEAD, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+            const int32_t has_tr = (verify_mode && b_hist_trace) ? 1 : 0;
+            const int32_t cell0 = swa ? pos0 % ring : pos0;
+            const float kv_norm = 1.0f / sqrtf((swa ? 1.0f : 2.0f) * N_CONV + 1.0f);
+            {
+                struct { int32_t C, off, n_heads; float norm; int32_t T, ch_total, slot, n_slot, has_trace, cell0, ring, is_v; float eps_or_clip; } a =
+                    {KV_W, OFF_K, swa ? 0 : N_HEAD_KV, kv_norm, T, N_CH, il, N_SLOT, has_tr, cell0, rg, 0, qk_clip};
+                [enc setComputePipelineState:pipe("ink_conv_kv_fused")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:b_kpre offset:0 atIndex:1];
+                [enc setBuffer:res offset:l.k_conv.off atIndex:2];
+                [enc setBuffer:(swa ? b_kpre : b_dk) offset:0 atIndex:3];
+                [enc setBuffer:hist offset:0 atIndex:4];
+                [enc setBuffer:(has_tr ? b_hist_trace : hist) offset:0 atIndex:5];
+                [enc setBuffer:kc[il] offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, 1, 1) threadsPerThreadgroup:MTLSizeMake(HEAD_DIM, 1, 1)];
+            }
+            {
+                struct { int32_t C, off, n_heads; float norm; int32_t T, ch_total, slot, n_slot, has_trace, cell0, ring, is_v; float eps_or_clip; } a =
+                    {KV_W, OFF_V, swa ? 0 : N_HEAD_KV, kv_norm, T, N_CH, il, N_SLOT, has_tr, cell0, rg, 1, eps};
+                [enc setComputePipelineState:pipe("ink_conv_kv_fused")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:b_vpre offset:0 atIndex:1];
+                [enc setBuffer:res offset:l.v_conv.off atIndex:2];
+                [enc setBuffer:(swa ? b_vpre : b_dv) offset:0 atIndex:3];
+                [enc setBuffer:hist offset:0 atIndex:4];
+                [enc setBuffer:(has_tr ? b_hist_trace : hist) offset:0 atIndex:5];
+                [enc setBuffer:vc[il] offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, 1, 1) threadsPerThreadgroup:MTLSizeMake(HEAD_DIM, 1, 1)];
+            }
+            bar();
+        } else {
+            tag("conv_kv");
+            conv(enc, b_kpre, l.k_conv, swa ? nil : b_dk, swa ? 0 : N_HEAD_KV, il, OFF_K, KV_W, T, b_k);
+            conv(enc, b_vpre, l.v_conv, swa ? nil : b_dv, swa ? 0 : N_HEAD_KV, il, OFF_V, KV_W, T, b_v);
+            bar();
+            tag("clip_norm");
+            l2clip(enc, b_q, &l.q_clip, N_HEAD, HEAD_DIM, T * N_HEAD, qk_clip);
+            l2clip(enc, b_k, nullptr, 0, HEAD_DIM, T * N_HEAD_KV, qk_clip);
+            rmsnorm(enc, b_v, 0, nullptr, 0, b_v, 0, HEAD_DIM, T * N_HEAD_KV, eps);
+            l2clip(enc, b_r, &l.rel_clip, N_HEAD, N_REL, T * N_HEAD, rel_clip);
+            bar();
+            if (!swa) {
+                ew(enc, "ink_scale_tau", {T * N_Q, log_alpha, (float) pos0, N_Q, log_floor}, {b_q});
+                ew(enc, "ink_scale_tau", {T * N_REL * N_HEAD, log_alpha, (float) pos0, N_REL * N_HEAD, log_floor}, {b_r});
+                bar();
+            }
+            tag("kv_store");
+            {
+                struct { int32_t width, cell0, ring, T; } a = {KV_W, swa ? pos0 % ring : pos0, rg, T};
+                [enc setComputePipelineState:pipe("ink_kv_store")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
+                [enc setBuffer:kc[il] offset:0 atIndex:3]; [enc setBuffer:vc[il] offset:0 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(KV_W, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             bar();
         }
-        tag("kv_store");
-        const int rg = swa ? ring : 0;
-        {
-            struct { int32_t width, cell0, ring, T; } a = {KV_W, swa ? pos0 % ring : pos0, rg, T};
-            [enc setComputePipelineState:pipe("ink_kv_store")];
-            [enc setBytes:&a length:sizeof(a) atIndex:0];
-            [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
-            [enc setBuffer:kc[il] offset:0 atIndex:3]; [enc setBuffer:vc[il] offset:0 atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(KV_W, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
-        bar();
+        bool gate_fused = false;
         {
             const int last = pos0 + T - 1;
             struct { int32_t n_head, n_kv_heads, head_dim, n_rel, pos0, last, n_cells, ring, window, extent; float scale; } a =
@@ -1256,43 +1373,74 @@ struct Engine::Impl {
                 [enc setBytes:&T32 length:sizeof(T32) atIndex:8];
                 [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, (T + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             } else {
+                const int32_t apply_g = fused_dense ? 1 : 0;
+                gate_fused = (apply_g != 0);
                 [enc setComputePipelineState:pipe("ink_attn")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_q offset:0 atIndex:1];
                 [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
                 [enc setBuffer:b_r offset:0 atIndex:4]; [enc setBuffer:res offset:l.rel_bias.off atIndex:5];
                 [enc setBuffer:b_sink offset:0 atIndex:6]; [enc setBuffer:b_att offset:0 atIndex:7];
+                [enc setBuffer:b_gate offset:0 atIndex:8];
+                [enc setBytes:&apply_g length:sizeof(apply_g) atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
             }
         }
         bar();
         tag("attn_out");
-        ew(enc, "ink_gate_sigmoid", {T * N_Q, 0, 0, 0, 0}, {b_att, b_gate});
-        bar();
+        if (!gate_fused) {
+            ew(enc, "ink_gate_sigmoid", {T * N_Q, 0, 0, 0, 0}, {b_att, b_gate});
+            bar();
+        }
         proj(enc, l.wo, b_att, T, b_o);
         bar();
-        conv(enc, b_o, l.post_conv, nil, 0, il, OFF_ATTN, N_EMBD, T, b_o);
-        bar();
-        if (dump) {
-            sync_dump();
-            dumpbuf("Qcur" + sfx, b_q, T * N_Q); dumpbuf("Kcur" + sfx, b_k, T * KV_W); dumpbuf("Vcur" + sfx, b_v, T * KV_W);
-            dumpbuf("Rcur" + sfx, b_r, T * N_REL * N_HEAD); dumpbuf("attn_out" + sfx, b_o, row);
-        }
-        tag("residual");
-        if (ip % BLOCK == 0) {
-            blocks.push_back(arena_add(b_inpSA, T));
-            copy(enc, b_o, 0, b_cur, 0, (int) row);
+        const bool fuse_post_t1 = (T == 1 && !dump && fused_dense);
+        if (fuse_post_t1) {
+            if (ip % BLOCK == 0) blocks.push_back(arena_add(b_inpSA, 1));
+            const int32_t has_tr = (verify_mode && b_hist_trace) ? 1 : 0;
+            struct { int32_t C, off; float norm; int32_t ch_total, slot, has_trace, add_res; float eps; } a =
+                {N_EMBD, OFF_ATTN, 1.0f / sqrtf((float) N_CONV + 1.0f), N_CH, il, has_tr, (ip % BLOCK == 0) ? 0 : 1, 1e-6f};
+            [enc setComputePipelineState:pipe("ink_post_conv_res_norm_t1")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:b_o offset:0 atIndex:1];
+            [enc setBuffer:res offset:l.post_conv.off atIndex:2];
+            [enc setBuffer:hist offset:0 atIndex:3];
+            [enc setBuffer:(has_tr ? b_hist_trace : hist) offset:0 atIndex:4];
+            [enc setBuffer:b_inpSA offset:0 atIndex:5];
+            [enc setBuffer:b_cur offset:0 atIndex:6];
+            [enc setBuffer:b_arena offset:0 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar();
+            tag("mix_ffn");
+            {
+                std::vector<int> stt = blocks; stt.push_back(ARENA_TMP);
+                mix(enc, stt, res, l.ffn_res_query.off, 1, 1, b_x, 2);
+                bar();
+            }
         } else {
-            ew(enc, "ink_add", {(int) row, 0, 0, 0, 0}, {b_inpSA, b_o, b_cur});
-        }
-        bar();
-        copy(enc, b_cur, 0, b_ffn_inp, 0, (int) row);
-        tag("mix_ffn");
-        {
-            std::vector<int> stt = blocks; stt.push_back(arena_add(b_cur, T, ARENA_TMP));
+            conv(enc, b_o, l.post_conv, nil, 0, il, OFF_ATTN, N_EMBD, T, b_o);
             bar();
-            mix(enc, stt, res, l.ffn_res_query.off, 1, T, b_x, 2);
+            if (dump) {
+                sync_dump();
+                dumpbuf("Qcur" + sfx, b_q, T * N_Q); dumpbuf("Kcur" + sfx, b_k, T * KV_W); dumpbuf("Vcur" + sfx, b_v, T * KV_W);
+                dumpbuf("Rcur" + sfx, b_r, T * N_REL * N_HEAD); dumpbuf("attn_out" + sfx, b_o, row);
+            }
+            tag("residual");
+            if (ip % BLOCK == 0) {
+                blocks.push_back(arena_add(b_inpSA, T));
+                copy(enc, b_o, 0, b_cur, 0, (int) row);
+            } else {
+                ew(enc, "ink_add", {(int) row, 0, 0, 0, 0}, {b_inpSA, b_o, b_cur});
+            }
             bar();
+            copy(enc, b_cur, 0, b_ffn_inp, 0, (int) row);
+            tag("mix_ffn");
+            {
+                std::vector<int> stt = blocks; stt.push_back(arena_add(b_cur, T, ARENA_TMP));
+                bar();
+                mix(enc, stt, res, l.ffn_res_query.off, 1, T, b_x, 2);
+                bar();
+            }
         }
         if (loop) control(l, 3, b_x, T);
         rmsnorm(enc, b_x, 0, &l.ffn_norm, 1, b_x, 0, N_EMBD, T, eps);
@@ -1314,10 +1462,25 @@ struct Engine::Impl {
         }
 
         tag("ffn_post");
-        conv(enc, b_moe, l.ffn_post_conv, nil, 0, il, OFF_FFN, N_EMBD, T, b_moe);
-        bar();
-        ew(enc, "ink_add", {(int) row, 0, 0, 0, 0}, {b_ffn_inp, b_moe, b_cur});
-        bar();
+        if (fuse_post_t1) {
+            const int32_t has_tr = (verify_mode && b_hist_trace) ? 1 : 0;
+            struct { int32_t C, off; float norm; int32_t ch_total, slot, has_trace, add_res; float eps; } a =
+                {N_EMBD, OFF_FFN, 1.0f / sqrtf((float) N_CONV + 1.0f), N_CH, il, has_tr, 1, 1e-6f};
+            [enc setComputePipelineState:pipe("ink_ffn_post_conv_add_t1")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:b_moe offset:0 atIndex:1];
+            [enc setBuffer:res offset:l.ffn_post_conv.off atIndex:2];
+            [enc setBuffer:hist offset:0 atIndex:3];
+            [enc setBuffer:(has_tr ? b_hist_trace : hist) offset:0 atIndex:4];
+            [enc setBuffer:b_cur offset:0 atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(N_EMBD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar();
+        } else {
+            conv(enc, b_moe, l.ffn_post_conv, nil, 0, il, OFF_FFN, N_EMBD, T, b_moe);
+            bar();
+            ew(enc, "ink_add", {(int) row, 0, 0, 0, 0}, {b_ffn_inp, b_moe, b_cur});
+            bar();
+        }
         if (dump) { sync_dump(); dumpbuf("ffn_out" + sfx, b_moe, row); dumpbuf("l_out" + sfx, b_cur, row); }
     }
 
@@ -1883,6 +2046,7 @@ struct Engine::Impl {
             rmsnorm(enc, b_x, 0, &output_norm, 1, b_x, 0, N_EMBD, T, eps);
             bar();
             if (want_logits) {
+                tag("lm_head");
                 if (all_logits && T > 1) {
                     if (T <= 4) mv_batch_ggml(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_x, 0, T, b_logits, 0);
                     else        mm(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_x, 0, T, b_logits, 0);
@@ -1895,7 +2059,6 @@ struct Engine::Impl {
                 }
             }
         }
-        if (prof && want_logits) { tag("lm_head"); }
         end_wait();
         if (gpu_route_active) {
             const int32_t * hl = (const int32_t *) b_hit_log.contents;

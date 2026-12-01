@@ -89,6 +89,35 @@ kernel void ink_l2clip(
     for (int i = tid; i < a.n; i += ntg) xr[i] = xr[i] * (a.has_w ? sr[i] : 1.0f) * k;
 }
 
+// Fused l2clip + optional log-position tau scale (for full-attention Q and R)
+struct ink_l2clip_tau_args {
+    int32_t n; int32_t nrows; float eps; int32_t has_w; int32_t w_rows;
+    float log_alpha; float pos0; int32_t log_floor; int32_t n_heads_row;
+};
+
+kernel void ink_l2clip_tau(
+        constant ink_l2clip_tau_args & a [[buffer(0)]],
+        device float *       x           [[buffer(1)]],
+        device const float * s           [[buffer(2)]],
+        uint  row   [[threadgroup_position_in_grid]],
+        ushort tid  [[thread_index_in_threadgroup]],
+        ushort ntg  [[threads_per_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[32];
+    device float * xr = x + (int64_t) row * a.n;
+    device const float * sr = s + (int64_t) (a.w_rows > 0 ? row % a.w_rows : 0) * a.n;
+    float acc = 0.0f;
+    for (int i = tid; i < a.n; i += ntg) { const float v = xr[i] * (a.has_w ? sr[i] : 1.0f); acc += v * v; }
+    acc = ink_simd_tg_sum(acc, sh, tiisg, sgitg, (ntg + 31) / 32);
+    float k = a.eps / max(sqrt(acc), a.eps);
+    if (a.log_alpha != 0.0f) {
+        const int t = (int) row / a.n_heads_row;
+        k *= 1.0f + a.log_alpha * log(max(1.0f, (a.pos0 + (float) t + 1.0f) / (float) a.log_floor));
+    }
+    for (int i = tid; i < a.n; i += ntg) xr[i] = xr[i] * (a.has_w ? sr[i] : 1.0f) * k;
+}
+
 // ---------------------------------------------------------------- elementwise (flat over T rows)
 
 struct ink_ew_args { int32_t n; float f0; float f1; int32_t i0; int32_t i1; };
@@ -182,6 +211,235 @@ kernel void ink_conv_trace(
         ht[0] = x0; ht[1] = x1; ht[2] = x2;
     }
     h[0] = x0; h[1] = x1; h[2] = x2;
+}
+
+// Fused conv + (l2clip for K | rmsnorm for V) + kv_store directly into fp16 KV cache (grid: N_HEAD_KV=8, threads: 128)
+struct ink_conv_kv_args {
+    int32_t C; int32_t off; int32_t n_heads; float norm; int32_t T; int32_t ch_total;
+    int32_t slot; int32_t n_slot; int32_t has_trace;
+    int32_t cell0; int32_t ring; int32_t is_v; float eps_or_clip;
+};
+
+kernel void ink_conv_kv_fused(
+        constant ink_conv_kv_args & a [[buffer(0)]],
+        device const float * cur        [[buffer(1)]],
+        device const float * w          [[buffer(2)]],
+        device const float * dyn        [[buffer(3)]],
+        device float *       hist       [[buffer(4)]],
+        device float *       hist_trace [[buffer(5)]],
+        device half *        kv_cache   [[buffer(6)]],
+        uint   tg    [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[4];
+    const int h = (int) tg;
+    const int c = h * 128 + (int) tid;
+    const int64_t ch_idx = (int64_t) a.slot * a.ch_total + (a.off + c);
+    device float * hp = hist + ch_idx * 3;
+    float x0 = hp[0], x1 = hp[1], x2 = hp[2];
+    const float w0 = w[4 * c], w1 = w[4 * c + 1], w2 = w[4 * c + 2], w3 = w[4 * c + 3];
+    const int64_t frame_floats = (int64_t) a.n_slot * a.ch_total * 3;
+    for (int t = 0; t < a.T; ++t) {
+        const float x3 = cur[(int64_t) t * a.C + c];
+        float y = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
+        if (a.n_heads > 0) {
+            device const float * d = dyn + (int64_t) t * a.n_heads * 4 + h * 4;
+            y += d[0] * x3 + d[1] * x2 + d[2] * x1 + d[3] * x0;
+        }
+        const float val = (x3 + y) * a.norm;
+        x0 = x1; x1 = x2; x2 = x3;
+        if (a.has_trace) {
+            device float * ht = hist_trace + (int64_t) t * frame_floats + ch_idx * 3;
+            ht[0] = x0; ht[1] = x1; ht[2] = x2;
+        }
+        const float acc = ink_simd_tg_sum(val * val, sh, tiisg, sgitg, 4);
+        const float sc = a.is_v ? rsqrt(acc / 128.0f + a.eps_or_clip)
+                                : (a.eps_or_clip / max(sqrt(acc), a.eps_or_clip));
+        const int cell = a.ring > 0 ? (a.cell0 + t) % a.ring : a.cell0 + t;
+        kv_cache[(int64_t) cell * a.C + c] = (half)(val * sc);
+    }
+    hp[0] = x0; hp[1] = x1; hp[2] = x2;
+}
+
+// Fused post_conv + optional residual add + arena_add(ARENA_TMP) for T=1 (1 TG of 256 threads, C=2304=9*256)
+struct ink_post_conv_res_args {
+    int32_t C; int32_t off; float norm; int32_t ch_total;
+    int32_t slot; int32_t has_trace; int32_t add_res; float eps;
+};
+
+kernel void ink_post_conv_res_norm_t1(
+        constant ink_post_conv_res_args & a [[buffer(0)]],
+        device const float * b_o         [[buffer(1)]],
+        device const float * w           [[buffer(2)]],
+        device float *       hist        [[buffer(3)]],
+        device float *       hist_trace  [[buffer(4)]],
+        device const float * b_inpSA     [[buffer(5)]],
+        device float *       b_cur       [[buffer(6)]],
+        device float *       b_arena_tmp [[buffer(7)]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[8];
+    float vals[9];
+    float s = 0.0f;
+    for (int k = 0; k < 9; ++k) {
+        const int c = k * 256 + (int) tid;
+        const int64_t ch_idx = (int64_t) a.slot * a.ch_total + (a.off + c);
+        device float * hp = hist + ch_idx * 3;
+        const float x0 = hp[0], x1 = hp[1], x2 = hp[2], x3 = b_o[c];
+        const float y = x0 * w[4 * c] + x1 * w[4 * c + 1] + x2 * w[4 * c + 2] + x3 * w[4 * c + 3];
+        const float o = (x3 + y) * a.norm;
+        hp[0] = x1; hp[1] = x2; hp[2] = x3;
+        if (a.has_trace) {
+            device float * ht = hist_trace + ch_idx * 3;
+            ht[0] = x1; ht[1] = x2; ht[2] = x3;
+        }
+        const float cur = a.add_res ? (b_inpSA[c] + o) : o;
+        b_cur[c] = cur;
+        vals[k] = cur;
+        s += cur * cur;
+    }
+    s = ink_simd_tg_sum(s, sh, tiisg, sgitg, 8);
+    const float sc = rsqrt(s / (float) a.C + a.eps);
+    for (int k = 0; k < 9; ++k) {
+        b_arena_tmp[k * 256 + (int) tid] = vals[k] * sc;
+    }
+}
+
+// Fused ffn_post_conv + in-place residual add into b_cur for T=1 (C=2304)
+kernel void ink_ffn_post_conv_add_t1(
+        constant ink_post_conv_res_args & a [[buffer(0)]],
+        device const float * b_moe      [[buffer(1)]],
+        device const float * w          [[buffer(2)]],
+        device float *       hist       [[buffer(3)]],
+        device float *       hist_trace [[buffer(4)]],
+        device float *       b_cur      [[buffer(5)]],
+        uint c [[thread_position_in_grid]]) {
+    if ((int) c >= a.C) return;
+    const int64_t ch_idx = (int64_t) a.slot * a.ch_total + (a.off + (int) c);
+    device float * hp = hist + ch_idx * 3;
+    const float x0 = hp[0], x1 = hp[1], x2 = hp[2], x3 = b_moe[c];
+    const float y = x0 * w[4 * c] + x1 * w[4 * c + 1] + x2 * w[4 * c + 2] + x3 * w[4 * c + 3];
+    const float o = (x3 + y) * a.norm;
+    hp[0] = x1; hp[1] = x2; hp[2] = x3;
+    if (a.has_trace) {
+        device float * ht = hist_trace + ch_idx * 3;
+        ht[0] = x1; ht[1] = x2; ht[2] = x3;
+    }
+    b_cur[c] += o;
+}
+
+// High-occupancy Q4_0 ctrl_down (ne00=4608, ne01=64 -> NR0=1, NSG=4 -> 16 TGs x 4 SGs = 64 SGs per ctrl!)
+struct ink_ctrl_down_args { int32_t ne00; int32_t ne01; uint64_t nb01; };
+
+kernel void ink_ctrl_down_q4_0(
+        constant ink_ctrl_down_args & a [[buffer(0)]],
+        device const char *  w          [[buffer(1)]],
+        device const float * x          [[buffer(2)]],
+        device float *       dst        [[buffer(3)]],
+        uint   tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort nsg   [[simdgroups_per_threadgroup]]) {
+    const int row = (int) tgpig * (int) nsg + (int) sgitg;
+    if (row >= a.ne01) return;
+    const int nb = a.ne00 / QK4_0;
+    device const block_q4_0 * ax = (device const block_q4_0 *)(w + (uint64_t) row * a.nb01);
+    const short ix = tiisg / 2;
+    const short il = (tiisg % 2) * 8;
+    float sumf = 0.0f;
+    for (int ib = ix; ib < nb; ib += 16) {
+        device const float * yb = x + ib * QK4_0 + il;
+        float yl[16];
+        float sumy0 = 0.0f, sumy1 = 0.0f;
+        for (short i = 0; i < 8; i += 2) {
+            sumy0 += yb[i + 0] + yb[i + 1];
+            yl[i + 0] = yb[i + 0];
+            yl[i + 1] = yb[i + 1] * (1.0f / 256.0f);
+            sumy1 += yb[i + 16] + yb[i + 17];
+            yl[i + 8] = yb[i + 16] * (1.0f / 16.0f);
+            yl[i + 9] = yb[i + 17] * (1.0f / 4096.0f);
+        }
+        sumf += block_q_n_dot_y(ax + ib, sumy0 + sumy1, yl, il);
+    }
+    const float tot = simd_sum(sumf);
+    if (tiisg == 0) dst[row] = tot;
+}
+
+// Fused ctrl_gain + ctrl_forget + control_mix (1 thread/output row -> 100% SIMD lane util on ne00=64!)
+struct ink_ctrl_up_args { int32_t ne01; int32_t T; uint64_t nb01; };
+
+inline float ink_dot_q4_0_64(device const block_q4_0 * b, threadgroup const float * y) {
+    float tot = 0.0f;
+    for (int ib = 0; ib < 2; ++ib) {
+        const float d = float(b[ib].d);
+        device const uint16_t * qs = (device const uint16_t *) b[ib].qs;
+        threadgroup const float * yb = y + ib * 32;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, sy = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            const uint16_t q = qs[k];
+            const float y0 = yb[2 * k], y1 = yb[2 * k + 1], y2 = yb[2 * k + 16], y3 = yb[2 * k + 17];
+            sy += (y0 + y1) + (y2 + y3);
+            s0 += y0 * float(q & 0x000Fu);
+            s1 += y1 * float((q >> 8) & 0x000Fu);
+            s2 += y2 * float((q >> 4) & 0x000Fu);
+            s3 += y3 * float(q >> 12);
+        }
+        tot += d * ((s0 + s1) + (s2 + s3) - 8.0f * sy);
+    }
+    return tot;
+}
+
+kernel void ink_ctrl_up_mix_q4_0(
+        constant ink_ctrl_up_args & a [[buffer(0)]],
+        device const char *  w_gain   [[buffer(1)]],
+        device const char *  w_forget [[buffer(2)]],
+        device const float * gd       [[buffer(3)]],
+        device const float * msg      [[buffer(4)]],
+        device float *       xb       [[buffer(5)]],
+        uint2 tg  [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_gd[64];
+    const int t = (int) tg.y;
+    if (tid < 64) sh_gd[tid] = gd[(int64_t) t * 64 + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int row = (int) tg.x * 256 + (int) tid;
+    if (row >= a.ne01) return;
+    const float g = ink_dot_q4_0_64((device const block_q4_0 *)(w_gain   + (uint64_t) row * a.nb01), sh_gd);
+    const float f = ink_dot_q4_0_64((device const block_q4_0 *)(w_forget + (uint64_t) row * a.nb01), sh_gd);
+    const int64_t idx = (int64_t) t * a.ne01 + row;
+    const float cur = xb[idx];
+    xb[idx] = cur - tanh(f) * cur + tanh(g) * msg[idx];
+}
+
+kernel void ink_ctrl_up_mix_f16(
+        constant ink_ctrl_up_args & a [[buffer(0)]],
+        device const char *  w_gain   [[buffer(1)]],
+        device const char *  w_forget [[buffer(2)]],
+        device const float * gd       [[buffer(3)]],
+        device const float * msg      [[buffer(4)]],
+        device float *       xb       [[buffer(5)]],
+        uint2 tg  [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_gd[64];
+    const int t = (int) tg.y;
+    if (tid < 64) sh_gd[tid] = gd[(int64_t) t * 64 + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int row = (int) tg.x * 256 + (int) tid;
+    if (row >= a.ne01) return;
+    device const half4 * wg = (device const half4 *)(w_gain   + (uint64_t) row * a.nb01);
+    device const half4 * wf = (device const half4 *)(w_forget + (uint64_t) row * a.nb01);
+    threadgroup const float4 * y4 = (threadgroup const float4 *) sh_gd;
+    float g = 0.0f, f = 0.0f;
+    for (int k = 0; k < 16; ++k) {
+        const float4 yv = y4[k];
+        g += dot(float4(wg[k]), yv);
+        f += dot(float4(wf[k]), yv);
+    }
+    const int64_t idx = (int64_t) t * a.ne01 + row;
+    const float cur = xb[idx];
+    xb[idx] = cur - tanh(f) * cur + tanh(g) * msg[idx];
 }
 
 // ---------------------------------------------------------------- depth mix
@@ -290,6 +548,8 @@ kernel void ink_attn(
         device const float * relb [[buffer(5)]],
         device const float * sink [[buffer(6)]],
         device float *       out  [[buffer(7)]],
+        device const float * gate [[buffer(8)]],
+        constant int32_t &   apply_gate [[buffer(9)]],
         uint2 tg     [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
@@ -390,7 +650,12 @@ kernel void ink_attn(
             A += float4(sh_acc[(qh * 8 + i) * 128 + tiisg * 4 + 0], sh_acc[(qh * 8 + i) * 128 + tiisg * 4 + 1],
                         sh_acc[(qh * 8 + i) * 128 + tiisg * 4 + 2], sh_acc[(qh * 8 + i) * 128 + tiisg * 4 + 3]) * c;
         }
-        *((device float4 *) (out + ((int64_t) t * a.n_head + h0 + qh) * a.head_dim) + tiisg) = A / S;
+        float4 res = A / S;
+        if (apply_gate) {
+            const float4 gv = *((device const float4 *)(gate + ((int64_t) t * a.n_head + h0 + qh) * a.head_dim) + tiisg);
+            res *= 1.0f / (1.0f + exp(-gv));
+        }
+        *((device float4 *) (out + ((int64_t) t * a.n_head + h0 + qh) * a.head_dim) + tiisg) = res;
     }
 }
 
