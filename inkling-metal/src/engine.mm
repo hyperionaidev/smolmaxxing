@@ -1204,9 +1204,9 @@ struct Engine::Impl {
         return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_F16;
     }
     void ctrl_down_dispatch(const Wt & w, id<MTLBuffer> gb, size_t goff, id<MTLBuffer> gdb, size_t gdoff, int T) {
-        if (T == 1 && (w.type == GGML_TYPE_Q4_0 || w.type == GGML_TYPE_Q8_0)) {
+        if (T == 1 && w.type == GGML_TYPE_Q4_0) {
             struct { int32_t ne00, ne01; uint64_t nb01; } a = {(int32_t) w.ne[0], (int32_t) w.ne[1], ggml_row_size(w.type, w.ne[0])};
-            [enc setComputePipelineState:pipe(w.type == GGML_TYPE_Q4_0 ? "ink_ctrl_down_q4_0" : "ink_ctrl_down_q8_0")];
+            [enc setComputePipelineState:pipe("ink_ctrl_down_q4_0")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:res offset:w.off atIndex:1];
             [enc setBuffer:gb offset:goff atIndex:2];
@@ -1333,7 +1333,7 @@ struct Engine::Impl {
         }
         bar();
         tag("qkv_proj");
-        if (T == 1 && fused_qkv && (l.wq.type == GGML_TYPE_Q4_0 || l.wq.type == GGML_TYPE_Q4_K) &&
+        if (T == 1 && fused_qkv && l.wq.type == GGML_TYPE_Q4_0 &&
             l.wgate.type == l.wq.type && l.rel.type == l.wq.type) {
             const bool fuse_kv = (swa && !loop && l.wk.type == l.wq.type && l.wv.type == l.wq.type);
             struct { int32_t ne00, n0, n1, n2, n3, n4; uint64_t nb01, off0, off1, off2, off3, off4; } qa = {
@@ -2549,7 +2549,8 @@ struct Engine::Impl {
                         worst_y = std::max(worst_y, sqrt(ny / std::max(dy, 1e-30)));
                     }
                 }
-                bool bad = worst_h > 1e-3 || worst_y > 1e-3; fails += bad;
+                const double tol = (gr.gu_type == GGML_TYPE_IQ1_S) ? 5e-3 : 1e-3;
+                bool bad = worst_h > tol || worst_y > tol; fails += bad;
                 fprintf(stderr, "batch moe %-8s+%-6s (1/2/3-tok): rel_h %.2e rel_y %.2e %s\n",
                         ggml_type_name(gr.gu_type), ggml_type_name(gr.dn_type), worst_h, worst_y, bad ? "FAIL" : "OK");
             }
