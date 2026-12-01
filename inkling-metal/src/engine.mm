@@ -1091,7 +1091,8 @@ struct Engine::Impl {
     int   prefill_topk = getenv("INK_PREFILL_TOPK") ? std::max(1, std::min(N_USED, atoi(getenv("INK_PREFILL_TOPK")))) : 0;
     bool  core_tau = getenv("INK_CORE_TAU") && atoi(getenv("INK_CORE_TAU")) != 0;
     bool fused_moe = !getenv("INK_FUSED_MOE") || atoi(getenv("INK_FUSED_MOE")) != 0;
-    bool fused_dn = getenv("INK_FUSED_DN") && atoi(getenv("INK_FUSED_DN")) != 0;
+    int  fused_dn  = getenv("INK_FUSED_DN") ? atoi(getenv("INK_FUSED_DN")) : 1;
+    int  xxs_mode  = getenv("INK_XXS_MODE") ? atoi(getenv("INK_XXS_MODE")) : 0;
     bool gpu_route = getenv("INK_GPU_ROUTE") && atoi(getenv("INK_GPU_ROUTE")) != 0;
     bool gpu_route_active = false;
     size_t defer_queue_max = getenv("INK_DEFER_Q") ? (size_t) atoi(getenv("INK_DEFER_Q")) : 48;
@@ -1373,19 +1374,26 @@ struct Engine::Impl {
                 (double) pg_pred_uncached / std::max<uint64_t>(1, pg_pred_n / pg_K));
     }
 
-    static const char * gu_situ_kernel(ggml_type t) {
+    const char * gu_situ_kernel(ggml_type t) const {
         switch (t) {
+            case GGML_TYPE_IQ2_XXS:
+                if (xxs_mode == 3) return nullptr;
+                if (xxs_mode == 1) return "ink_moe_gu_situ_iq2_xxs_nr2";
+                if (xxs_mode == 2) return "ink_moe_gu_situ_iq2_xxs_sh4";
+                return "ink_moe_gu_situ_iq2_xxs";
             case GGML_TYPE_IQ2_XS:  return "ink_moe_gu_situ_iq2_xs";
             case GGML_TYPE_IQ2_S:   return "ink_moe_gu_situ_iq2_s";
             case GGML_TYPE_IQ1_S:   return "ink_moe_gu_situ_iq1_s";
             default: return nullptr;
         }
     }
-    void moe_gu_situ(id<MTLComputeCommandEncoder> e, const Group & gr, id<MTLBuffer> xb, int n_active, size_t off = 0) {
+    void moe_gu_situ(id<MTLComputeCommandEncoder> e, const Group & gr, id<MTLBuffer> xb, int n_active, size_t off = 0, const char * fn_override = nullptr, int mode_override = -1) {
         if (n_active <= 0) return;
+        const char * fn = fn_override ? fn_override : gu_situ_kernel(gr.gu_type);
+        const int xm = mode_override >= 0 ? mode_override : xxs_mode;
         struct { int32_t ne00, n_ff; uint64_t nb01, stride; float beta, lambda; } a =
             {N_EMBD, N_FF, ggml_row_size(gr.gu_type, N_EMBD), gr.gu_bytes, situ_beta, situ_lambda};
-        [e setComputePipelineState:pipe(gu_situ_kernel(gr.gu_type))];
+        [e setComputePipelineState:pipe(fn)];
         [e setBytes:&a length:sizeof(a) atIndex:0];
         [e setBuffer:gr.gu_bank offset:0 atIndex:1];
         [e setBuffer:xb offset:0 atIndex:2];
@@ -1393,10 +1401,16 @@ struct Engine::Impl {
         [e setBuffer:b_rscale offset:off atIndex:4];
         [e setBuffer:b_h offset:0 atIndex:5];
         if (gr.gu_type == GGML_TYPE_IQ2_XXS) {
-            [e setThreadgroupMemoryLength:pad16(256 * 8 + 128) atIndex:0];
-            [e dispatchThreadgroups:MTLSizeMake((N_FF + 3) / 4, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            if (xm == 2) {
+                [e setThreadgroupMemoryLength:pad16(256 * 8) atIndex:0];
+                [e dispatchThreadgroups:MTLSizeMake((N_FF + 15) / 16, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            } else if (xm == 1) {
+                [e dispatchThreadgroups:MTLSizeMake((N_FF + 3) / 4, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            } else {
+                [e dispatchThreadgroups:MTLSizeMake((N_FF + 7) / 8, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            }
         } else if (gr.gu_type == GGML_TYPE_IQ2_XS) {
-            [e setThreadgroupMemoryLength:pad16(512 * 8 + 128) atIndex:0];
+            [e setThreadgroupMemoryLength:pad16(512 * 8) atIndex:0];
             [e dispatchThreadgroups:MTLSizeMake((N_FF + 15) / 16, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         } else {
             [e dispatchThreadgroups:MTLSizeMake((N_FF + 7) / 8, 1, n_active) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
@@ -1449,9 +1463,31 @@ struct Engine::Impl {
             [enc dispatchThreads:MTLSizeMake(N_FF, topk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
         bar();
-        mv_id(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, 0, gr.dn_bytes, b_h, topk, b_y, topk, off);
-        bar();
-        {
+        if (fused_dn > 0 && gr.dn_type == GGML_TYPE_Q2_0) {
+            if (fused_dn == 3) {
+                struct { int32_t ne00, ne01; uint64_t nb01, stride; } a = {N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes};
+                [enc setComputePipelineState:pipe("ink_mv_id_q2_0")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:gr.dn_bank offset:0 atIndex:1];
+                [enc setBuffer:b_h offset:0 atIndex:2];
+                [enc setBuffer:b_ids offset:off atIndex:3];
+                [enc setBuffer:b_y offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, topk) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                bar();
+                struct { int32_t n, k, T; } ar = {N_EMBD, topk, 1};
+                [enc setComputePipelineState:pipe("ink_moe_reduce")];
+                [enc setBytes:&ar length:sizeof(ar) atIndex:0];
+                [enc setBuffer:b_y offset:0 atIndex:1];
+                [enc setBuffer:b_wt offset:off atIndex:2];
+                [enc setBuffer:b_rows offset:off atIndex:3];
+                [enc setBuffer:b_moe offset:0 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(N_EMBD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                moe_dn_reduce_q2_0(enc, gr, b_moe, topk, off, fused_dn == 2);
+            }
+        } else {
+            mv_id(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, 0, gr.dn_bytes, b_h, topk, b_y, topk, off);
+            bar();
             struct { int32_t n, k, T; } a = {N_EMBD, topk, 1};
             [enc setComputePipelineState:pipe("ink_moe_reduce")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
@@ -1544,17 +1580,17 @@ struct Engine::Impl {
         }
         bar();
     }
-    void moe_dn_reduce_q2_0(id<MTLComputeCommandEncoder> e, const Group & gr, id<MTLBuffer> out, int n_active) {
+    void moe_dn_reduce_q2_0(id<MTLComputeCommandEncoder> e, const Group & gr, id<MTLBuffer> out, int n_active, size_t off = 0, bool ib8 = false) {
         struct { int32_t ne00, ne01; uint64_t nb01, stride; int32_t n_active; } a =
             {N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes, n_active};
-        [e setComputePipelineState:pipe("ink_moe_dn_reduce_q2_0")];
+        [e setComputePipelineState:pipe(ib8 ? "ink_moe_dn_reduce_q2_0_ib8" : "ink_moe_dn_reduce_q2_0")];
         [e setBytes:&a length:sizeof(a) atIndex:0];
         [e setBuffer:gr.dn_bank offset:0 atIndex:1];
         [e setBuffer:b_h offset:0 atIndex:2];
-        [e setBuffer:b_ids offset:0 atIndex:3];
-        [e setBuffer:b_wt offset:0 atIndex:4];
+        [e setBuffer:b_ids offset:off atIndex:3];
+        [e setBuffer:b_wt offset:off atIndex:4];
         [e setBuffer:out offset:0 atIndex:5];
-        [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+        [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
     }
 
     void moe(const Layer & l, int il, int T) {
@@ -1670,9 +1706,22 @@ struct Engine::Impl {
                 situ(nk, 0);
             }
             bar();
-            if (fused_dn && gr.dn_type == GGML_TYPE_Q2_0) {
-                moe_dn_reduce_q2_0(enc, gr, b_moe, nk);
-                did_reduce = true;
+            if (fused_dn > 0 && gr.dn_type == GGML_TYPE_Q2_0) {
+                if (fused_dn == 3) {
+                    struct { int32_t ne00, ne01; uint64_t nb01, stride; } a = {N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes};
+                    [enc setComputePipelineState:pipe("ink_mv_id_q2_0")];
+                    [enc setBytes:&a length:sizeof(a) atIndex:0];
+                    [enc setBuffer:gr.dn_bank offset:0 atIndex:1];
+                    [enc setBuffer:b_h offset:0 atIndex:2];
+                    [enc setBuffer:b_ids offset:0 atIndex:3];
+                    [enc setBuffer:b_y offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, nk) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                    bar();
+                    reduce_k = nk;
+                } else {
+                    moe_dn_reduce_q2_0(enc, gr, b_moe, nk, 0, fused_dn == 2);
+                    did_reduce = true;
+                }
             } else {
                 if (nk > 0) {
                     mv_id(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, 0, gr.dn_bytes, b_h, nk, b_y, nk);
@@ -2048,7 +2097,28 @@ struct Engine::Impl {
                 t_gu_old = (c.GPUEndTime - c.GPUStartTime) / R;
                 ref_h.assign((const float *) b_h.contents, (const float *) b_h.contents + N_USED * N_FF);
             }
-            if (gu_situ_kernel(gr.gu_type)) {
+            if (gr.gu_type == GGML_TYPE_IQ2_XXS) {
+                struct Var { const char * label; const char * fn; int mode; };
+                const Var vars[] = {
+                    {"iq2_xxs NR4-nosh", "ink_moe_gu_situ_iq2_xxs",     0},
+                    {"iq2_xxs NR2-nosh", "ink_moe_gu_situ_iq2_xxs_nr2", 1},
+                    {"iq2_xxs NR4-sh4",  "ink_moe_gu_situ_iq2_xxs_sh4", 2},
+                };
+                for (auto & v : vars) {
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                    for (int r = 0; r < R; ++r) moe_gu_situ(e, gr, b_x, N_USED, 0, v.fn, v.mode);
+                    [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                    t_gu_new = (c.GPUEndTime - c.GPUStartTime) / R;
+                    got_h.assign((const float *) b_h.contents, (const float *) b_h.contents + N_USED * N_FF);
+                    double num = 0, den = 0;
+                    for (size_t i = 0; i < ref_h.size(); ++i) { double d = got_h[i] - ref_h[i]; num += d * d; den += (double) ref_h[i] * ref_h[i]; }
+                    double rel = sqrt(num / std::max(den, 1e-30));
+                    bool bad = rel > 1e-4; fails += bad;
+                    fprintf(stderr, "fused gu+situ %-16s: old %6.1f us -> new %6.1f us (%.2fx) rel %.2e %s\n",
+                            v.label, t_gu_old * 1e6, t_gu_new * 1e6, t_gu_old / t_gu_new, rel, bad ? "FAIL" : "OK");
+                }
+            } else if (gu_situ_kernel(gr.gu_type)) {
                 id<MTLCommandBuffer> c = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
                 for (int r = 0; r < R; ++r) moe_gu_situ(e, gr, b_x, N_USED);
@@ -2059,7 +2129,7 @@ struct Engine::Impl {
                 for (size_t i = 0; i < ref_h.size(); ++i) { double d = got_h[i] - ref_h[i]; num += d * d; den += (double) ref_h[i] * ref_h[i]; }
                 double rel = sqrt(num / std::max(den, 1e-30));
                 bool bad = rel > 1e-4; fails += bad;
-                fprintf(stderr, "fused gu+situ %-8s: old %6.1f us -> new %6.1f us (%.2fx) rel %.2e %s\n",
+                fprintf(stderr, "fused gu+situ %-16s: old %6.1f us -> new %6.1f us (%.2fx) rel %.2e %s\n",
                         ggml_type_name(gr.gu_type), t_gu_old * 1e6, t_gu_new * 1e6, t_gu_old / t_gu_new, rel, bad ? "FAIL" : "OK");
             }
             // Down + reduce
@@ -2082,35 +2152,40 @@ struct Engine::Impl {
                     t_dn_old = (c.GPUEndTime - c.GPUStartTime) / R;
                     ref_o.assign((const float *) b_moe.contents, (const float *) b_moe.contents + N_EMBD);
                 }
-                {
+                for (int mode = 1; mode <= 3; ++mode) {
+                    const char * lbl = mode == 1 ? "q2_0 fused-ib16" : (mode == 2 ? "q2_0 fused-ib8" : "q2_0 par-nr8+red");
                     id<MTLCommandBuffer> c = [queue commandBuffer];
                     id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
                     for (int r = 0; r < R; ++r) {
-                        struct { int32_t ne00, ne01; uint64_t nb01, stride; } a = {N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes};
-                        [e setComputePipelineState:pipe("ink_mv_id_q2_0")];
-                        [e setBytes:&a length:sizeof(a) atIndex:0];
-                        [e setBuffer:gr.dn_bank offset:0 atIndex:1];
-                        [e setBuffer:b_h offset:0 atIndex:2];
-                        [e setBuffer:b_ids offset:0 atIndex:3];
-                        [e setBuffer:b_y offset:0 atIndex:4];
-                        [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 7) / 8, 1, N_USED) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
-                        struct { int32_t n, k, T; } ar = {N_EMBD, N_USED, 1};
-                        [e setComputePipelineState:pipe("ink_moe_reduce")];
-                        [e setBytes:&ar length:sizeof(ar) atIndex:0];
-                        [e setBuffer:b_y offset:0 atIndex:1]; [e setBuffer:b_wt offset:0 atIndex:2];
-                        [e setBuffer:b_rows offset:0 atIndex:3]; [e setBuffer:b_moe offset:0 atIndex:4];
-                        [e dispatchThreads:MTLSizeMake(N_EMBD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        if (mode == 3) {
+                            struct { int32_t ne00, ne01; uint64_t nb01, stride; } a = {N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes};
+                            [e setComputePipelineState:pipe("ink_mv_id_q2_0")];
+                            [e setBytes:&a length:sizeof(a) atIndex:0];
+                            [e setBuffer:gr.dn_bank offset:0 atIndex:1];
+                            [e setBuffer:b_h offset:0 atIndex:2];
+                            [e setBuffer:b_ids offset:0 atIndex:3];
+                            [e setBuffer:b_y offset:0 atIndex:4];
+                            [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, N_USED) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                            struct { int32_t n, k, T; } ar = {N_EMBD, N_USED, 1};
+                            [e setComputePipelineState:pipe("ink_moe_reduce")];
+                            [e setBytes:&ar length:sizeof(ar) atIndex:0];
+                            [e setBuffer:b_y offset:0 atIndex:1]; [e setBuffer:b_wt offset:0 atIndex:2];
+                            [e setBuffer:b_rows offset:0 atIndex:3]; [e setBuffer:b_moe offset:0 atIndex:4];
+                            [e dispatchThreads:MTLSizeMake(N_EMBD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        } else {
+                            moe_dn_reduce_q2_0(e, gr, b_moe, N_USED, 0, mode == 2);
+                        }
                     }
                     [e endEncoding]; [c commit]; [c waitUntilCompleted];
                     t_dn_new = (c.GPUEndTime - c.GPUStartTime) / R;
                     got_o.assign((const float *) b_moe.contents, (const float *) b_moe.contents + N_EMBD);
+                    double num = 0, den = 0;
+                    for (size_t i = 0; i < ref_o.size(); ++i) { double d = got_o[i] - ref_o[i]; num += d * d; den += (double) ref_o[i] * ref_o[i]; }
+                    double rel = sqrt(num / std::max(den, 1e-30));
+                    bool bad = rel > 1e-4; fails += bad;
+                    fprintf(stderr, "fused dn+red  %-16s: old %6.1f us -> new %6.1f us (%.2fx) rel %.2e %s\n",
+                            lbl, t_dn_old * 1e6, t_dn_new * 1e6, t_dn_old / t_dn_new, rel, bad ? "FAIL" : "OK");
                 }
-                double num = 0, den = 0;
-                for (size_t i = 0; i < ref_o.size(); ++i) { double d = got_o[i] - ref_o[i]; num += d * d; den += (double) ref_o[i] * ref_o[i]; }
-                double rel = sqrt(num / std::max(den, 1e-30));
-                bool bad = rel > 1e-4; fails += bad;
-                fprintf(stderr, "fused dn+red  %-8s: old %6.1f us -> new %6.1f us (%.2fx) rel %.2e %s\n",
-                        ggml_type_name(gr.dn_type), t_dn_old * 1e6, t_dn_new * 1e6, t_dn_old / t_dn_new, rel, bad ? "FAIL" : "OK");
             }
         }
         return fails;
