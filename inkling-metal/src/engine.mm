@@ -335,27 +335,51 @@ struct Engine::Impl {
         [enc setThreadgroupMemoryLength:(bco ? 8192 : 6144) atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake((T + 31) / 32, (ne01 + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     }
-    // ggml mv with ne1 = T (Q4_0 uses fast block_q_n_dot_y batched kernel reading W ONCE!)
+    // ggml mv with ne1 = T (Q4_0, Q4_K, Q3_K, F16 use fast batched kernels reading W ONCE for T <= 8!)
     void mv_batch_ggml(id<MTLComputeCommandEncoder> enc, ggml_type t, int64_t ne00, int64_t ne01,
                        id<MTLBuffer> wb, size_t woff, id<MTLBuffer> xb, size_t xoff, int T, id<MTLBuffer> yb, size_t yoff) {
-        if (t == GGML_TYPE_Q4_0 && T <= 4) {
+        if (t == GGML_TYPE_Q4_0 && T <= 8) {
             struct { int32_t ne00, ne01, T; uint64_t nb01; } a = {(int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00)};
-            [enc setComputePipelineState:pipe("ink_mv_q4_0_batch")];
-            [enc setBytes:&a length:sizeof(a) atIndex:0];
-            [enc setBuffer:wb offset:woff atIndex:1];
-            [enc setBuffer:xb offset:xoff atIndex:2];
-            [enc setBuffer:yb offset:yoff atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            if (T == 2) {
+                [enc setComputePipelineState:pipe("ink_mv_q4_0_batch_t2")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((ne01 + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            } else if (T <= 4) {
+                [enc setComputePipelineState:pipe("ink_mv_q4_0_batch")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            } else {
+                [enc setComputePipelineState:pipe("ink_mv_q4_0_batch_t8")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((ne01 + 1) / 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            }
             return;
         }
-        if (t == GGML_TYPE_Q3_K && T <= 4) {
+        if (t == GGML_TYPE_Q4_K && T <= 8) {
+            struct { int32_t ne00, ne01, T; uint64_t nb01; } a = {(int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00)};
+            [enc setComputePipelineState:pipe("ink_mv_q4_K_batch")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((ne01 + 1) / 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            return;
+        }
+        if (t == GGML_TYPE_Q3_K && T <= 8) {
             struct { int32_t ne00, ne01, T; uint64_t nb01; } a = {(int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00)};
             [enc setComputePipelineState:pipe("ink_mv_q3_K_batch")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
-            [enc setBuffer:wb offset:woff atIndex:1];
-            [enc setBuffer:xb offset:xoff atIndex:2];
-            [enc setBuffer:yb offset:yoff atIndex:3];
+            [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((ne01 + 1) / 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            return;
+        }
+        if (t == GGML_TYPE_F16 && T <= 8 && (ne00 % 4 == 0)) {
+            struct { int32_t ne00, ne01, T; uint64_t nb01; } a = {(int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00)};
+            [enc setComputePipelineState:pipe("ink_mv_f16_batch")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((ne01 + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             return;
         }
         MV p = mv_params(t, ne00);
@@ -379,10 +403,10 @@ struct Engine::Impl {
         const int64_t ng = p.row_grid ? (ne01 + p.nr0 - 1) / p.nr0 : (ne01 + p.nr0 * p.nsg - 1) / (p.nr0 * p.nsg);
         [enc dispatchThreadgroups:MTLSizeMake(ng, T, 1) threadsPerThreadgroup:MTLSizeMake(32, p.nsg, 1)];
     }
-    // T == 1: mat-vec, T <= 4: ggml mv with ne1=T, else mat-mat
+    // T == 1: mat-vec, T <= 8: fast batched mv, else mat-mat
     void proj(id<MTLComputeCommandEncoder> enc, const Wt & w, id<MTLBuffer> xb, int T, id<MTLBuffer> yb) {
         if (T == 1)      mv(enc, w.type, w.ne[0], w.ne[1], res, w.off, xb, 0, yb, 0);
-        else if (T <= 4) mv_batch_ggml(enc, w.type, w.ne[0], w.ne[1], res, w.off, xb, 0, T, yb, 0);
+        else if (T <= 8) mv_batch_ggml(enc, w.type, w.ne[0], w.ne[1], res, w.off, xb, 0, T, yb, 0);
         else             mm(enc, w.type, w.ne[0], w.ne[1], res, w.off, xb, 0, T, yb, 0);
     }
     // decode experts: dst[slot][ne01] = bank[ids[slot]] . src1[slot % ne11]
@@ -769,8 +793,9 @@ struct Engine::Impl {
         b_r = f(T * N_REL * N_HEAD); b_sink = f(T * N_HEAD); b_dk = f(T * N_CONV * N_HEAD_KV); b_dv = f(T * N_CONV * N_HEAD_KV);
         b_att = f(T * N_Q); b_gate = f(T * N_Q); b_o = f(T * N_EMBD); b_ffn_inp = f(T * N_EMBD); b_router = f(T * N_EXPERT);
         const size_t n_slot_t = std::max<size_t>(T, N_SLOT);
-        b_ids = f(N_SLOT * N_USED); b_xg = f(T * N_USED * N_EMBD); b_gu = f(T * N_USED * 2 * N_FF); b_h = f(T * N_USED * N_FF);
-        b_y = f(T * N_USED * N_EMBD); b_rows = f(n_slot_t * N_USED); b_wt = f(n_slot_t * N_USED); b_rscale = f(n_slot_t * N_USED); b_src = f(T * N_USED);
+        b_ids = f(N_SLOT * N_USED); b_xg = f(T * N_USED * N_EMBD); b_gu = f(T * N_USED * 2 * N_FF);
+        b_h = f(std::max<size_t>(T * N_USED, 512) * N_FF);
+        b_y = f(std::max<size_t>(T * N_USED, 512) * N_EMBD); b_rows = f(n_slot_t * N_USED); b_wt = f(n_slot_t * N_USED); b_rscale = f(n_slot_t * N_USED); b_src = f(T * N_USED);
         b_moe = f(T * N_EMBD); b_msg = f(4 * T * N_EMBD); b_g = f(T * 2 * N_EMBD); b_gd = f(T * 64);
         b_g_c3 = f(3 * 8 * 2 * N_EMBD); b_gd_c3 = f(3 * 8 * 64);
         b_gain = f(T * N_EMBD); b_forget = f(T * N_EMBD);
@@ -1727,7 +1752,7 @@ struct Engine::Impl {
             [enc setBuffer:b_u_mask offset:u_off atIndex:4];
             [enc setBuffer:b_u_count offset:c_off atIndex:5];
             [enc setBuffer:b_y offset:0 atIndex:6];
-            if (is_q2) [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 7) / 8, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            if (is_q2) [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
             else       [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 3) / 4, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         }
         bar();
@@ -2048,10 +2073,19 @@ struct Engine::Impl {
             if (want_logits) {
                 tag("lm_head");
                 if (all_logits && T > 1) {
-                    if (T <= 4) mv_batch_ggml(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_x, 0, T, b_logits, 0);
+                    if (T <= 8) mv_batch_ggml(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_x, 0, T, b_logits, 0);
                     else        mm(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_x, 0, T, b_logits, 0);
                     bar();
                     ew(enc, "ink_softcap", {T * n_vocab_pad, softcap, 0, 0, 0}, {b_logits});
+                } else if (output.type == GGML_TYPE_Q3_K && fused_dense) {
+                    struct { int32_t ne00, ne01; uint64_t nb01; float softcap; } a =
+                        {(int32_t) output.ne[0], n_vocab, ggml_row_size(output.type, output.ne[0]), softcap};
+                    [enc setComputePipelineState:pipe("ink_mv_q3_K_softcap")];
+                    [enc setBytes:&a length:sizeof(a) atIndex:0];
+                    [enc setBuffer:res offset:output.off atIndex:1];
+                    [enc setBuffer:b_x offset:(size_t)(T - 1) * N_EMBD * 4 atIndex:2];
+                    [enc setBuffer:b_logits offset:0 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((n_vocab + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
                 } else {
                     mv(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_x, (size_t) (T - 1) * N_EMBD * 4, b_logits, 0);
                     bar();
@@ -2350,6 +2384,86 @@ struct Engine::Impl {
                             lbl, t_dn_old * 1e6, t_dn_new * 1e6, t_dn_old / t_dn_new, rel, bad ? "FAIL" : "OK");
                 }
             }
+        }
+        // 2. LM head Q3_K + softcap microbench (when INK_LM_Q3=1)
+        if (output.type == GGML_TYPE_Q3_K) {
+            float * x = (float *) b_x.contents;
+            for (int i = 0; i < N_EMBD; ++i) x[i] = sinf(i * 0.23f) * 0.5f;
+            const int R = 10;
+            double t_old = 0, t_new = 0;
+            std::vector<float> ref_l, got_l;
+            {
+                id<MTLCommandBuffer> c = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                for (int r = 0; r < R; ++r) {
+                    mv(e, output.type, output.ne[0], output.ne[1], res, output.off, b_x, 0, b_logits, 0);
+                    ew(e, "ink_softcap", {n_vocab, softcap, 0, 0, 0}, {b_logits});
+                }
+                [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                t_old = (c.GPUEndTime - c.GPUStartTime) / R;
+                ref_l.assign((const float *) b_logits.contents, (const float *) b_logits.contents + n_vocab);
+            }
+            {
+                id<MTLCommandBuffer> c = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                struct { int32_t ne00, ne01; uint64_t nb01; float softcap; } a =
+                    {(int32_t) output.ne[0], n_vocab, ggml_row_size(output.type, output.ne[0]), softcap};
+                for (int r = 0; r < R; ++r) {
+                    [e setComputePipelineState:pipe("ink_mv_q3_K_softcap")];
+                    [e setBytes:&a length:sizeof(a) atIndex:0];
+                    [e setBuffer:res offset:output.off atIndex:1];
+                    [e setBuffer:b_x offset:0 atIndex:2];
+                    [e setBuffer:b_logits offset:0 atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake((n_vocab + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                }
+                [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                t_new = (c.GPUEndTime - c.GPUStartTime) / R;
+                got_l.assign((const float *) b_logits.contents, (const float *) b_logits.contents + n_vocab);
+            }
+            double num = 0, den = 0;
+            for (int i = 0; i < n_vocab; ++i) { double d = got_l[i] - ref_l[i]; num += d * d; den += (double) ref_l[i] * ref_l[i]; }
+            double rel = sqrt(num / std::max(den, 1e-30));
+            bool bad = rel > 1e-3; fails += bad;
+            fprintf(stderr, "lm_head q3_K+sc               : old %6.1f us -> new %6.1f us (%.2fx) rel %.2e %s\n",
+                    t_old * 1e6, t_new * 1e6, t_old / t_new, rel, bad ? "FAIL" : "OK");
+        }
+        // 3. Batched mat-vec kernels (Q4_0 T=2/6, Q4_K T=2/4, F16 T=2/4) vs T*mv
+        {
+            auto check_batch = [&](const char * lbl, const Wt & w, int T) {
+                float * x = (float *) b_xg.contents;
+                for (int i = 0; i < T * (int) w.ne[0]; ++i) x[i] = sinf(i * 0.19f + T) * 0.5f;
+                const int R = 20;
+                double t_old = 0, t_new = 0;
+                std::vector<float> ref_v, got_v;
+                {
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                    for (int r = 0; r < R; ++r)
+                        for (int t = 0; t < T; ++t)
+                            mv(e, w.type, w.ne[0], w.ne[1], res, w.off, b_xg, (size_t) t * w.ne[0] * 4, b_y, (size_t) t * w.ne[1] * 4);
+                    [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                    t_old = (c.GPUEndTime - c.GPUStartTime) / R;
+                    ref_v.assign((const float *) b_y.contents, (const float *) b_y.contents + T * w.ne[1]);
+                }
+                {
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                    for (int r = 0; r < R; ++r)
+                        mv_batch_ggml(e, w.type, w.ne[0], w.ne[1], res, w.off, b_xg, 0, T, b_gu, 0);
+                    [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                    t_new = (c.GPUEndTime - c.GPUStartTime) / R;
+                    got_v.assign((const float *) b_gu.contents, (const float *) b_gu.contents + T * w.ne[1]);
+                }
+                double num = 0, den = 0;
+                for (size_t i = 0; i < ref_v.size(); ++i) { double d = got_v[i] - ref_v[i]; num += d * d; den += (double) ref_v[i] * ref_v[i]; }
+                double rel = sqrt(num / std::max(den, 1e-30));
+                bool bad = rel > 1e-4; fails += bad;
+                fprintf(stderr, "batch mv %-16s T=%d: old %6.1f us -> new %6.1f us (%.2fx) rel %.2e %s\n",
+                        lbl, T, t_old * 1e6, t_new * 1e6, t_old / t_new, rel, bad ? "FAIL" : "OK");
+            };
+            if (L[0].wq.type == GGML_TYPE_Q4_0) { check_batch("wq Q4_0", L[0].wq, 2); check_batch("wq Q4_0", L[0].wq, 6); }
+            if (L[0].wq.type == GGML_TYPE_Q4_K) { check_batch("wq Q4_K", L[0].wq, 2); check_batch("wq Q4_K", L[0].wq, 4); }
+            if (L[0].gate_inp.type == GGML_TYPE_F16) { check_batch("router F16", L[0].gate_inp, 2); check_batch("router F16", L[0].gate_inp, 4); }
         }
         return fails;
     }

@@ -282,8 +282,8 @@ static int run_verify_bench(const char * model, const std::string & logits_file)
     }
     printf("verify_bench rollback+batch argmax agree: %d/3 (pos 1..3)\n", match);
 
-    // 2. Speed benchmark for T = 1, 2, 3, 4
-    for (int T : {1, 2, 3, 4}) {
+    // 2. Speed benchmark for T = 1, 2, 3, 4, 6
+    for (int T : {1, 2, 3, 4, 6}) {
         const int R = 16;
         auto s0 = eng.stats();
         for (int r = 0; r < R; ++r) {
