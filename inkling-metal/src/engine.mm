@@ -1096,6 +1096,9 @@ struct Engine::Impl {
         [enc endEncoding]; [cb commit];
         const double t0 = now_s();
         [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            fprintf(stderr, "ink: Metal CB error: %s\n", cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+        }
         st.t_wait += now_s() - t0;
         st.t_gpu += cb.GPUEndTime - cb.GPUStartTime;
         if (prof) { prof_t[prof_cur] += cb.GPUEndTime - cb.GPUStartTime; prof_cur = "start"; }
@@ -1214,7 +1217,8 @@ struct Engine::Impl {
     }
 
     // Concurrent loop control for c=0,1,2 (Q, K, V): collapses 12 barriers -> 3 barriers and triples GPU occupancy!
-    void control_batch3(const Layer & l, id<MTLBuffer> in[3], int T) {
+    void control_batch3(const Layer & l, id<MTLBuffer> b0, id<MTLBuffer> b1, id<MTLBuffer> b2, int T) {
+        id<MTLBuffer> in[3] = {b0, b1, b2};
         for (int c = 0; c < 3; ++c) {
             const size_t msg_off = (size_t) c * T * N_EMBD * 4;
             const size_t g_off   = (size_t) c * T * 2 * N_EMBD * 4;
@@ -1266,7 +1270,7 @@ struct Engine::Impl {
             mix(enc, stt, res, l.msg_query.off, 4, T, b_msg, 1);
             bar();
             if (T <= 8 && fused_dense && (l.ctrl_gain[0].type == GGML_TYPE_Q4_0 || l.ctrl_gain[0].type == GGML_TYPE_F16)) {
-                control_batch3(l, in, T);
+                control_batch3(l, in[0], in[1], in[2], T);
             } else {
                 for (int j = 0; j < 3; ++j) control(l, j, in[j], T);
             }
