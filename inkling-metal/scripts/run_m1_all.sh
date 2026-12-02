@@ -211,7 +211,7 @@ if [ -f "$DSPARK" ]; then
     NOMK=$(echo "$cfg" | awk '{print $3}' | cut -d= -f2)
     echo ">>> DSpark sweep: $cfg <<<"
     INK_CTX=2048 INK_UB=256 INK_DECODE=64 INK_DRAFT_K=3 INK_DSPARK_ONLY=1 \
-      INK_DSPARK_TAPS="$TAPS" INK_DSPARK_NEOX="$NEOX" INK_DSPARK_NO_MARKOV="$NOMK" \
+      INK_DSPARK_TAPS="$TAPS" INK_DSPARK_ROPE_NEOX="$NEOX" INK_DSPARK_NO_MARKOV="$NOMK" \
       INK_SHRT_PATH="$SHRT_PCA" INK_SHRT_K=512 INK_DSPARK_MODEL="$DSPARK" \
       ./build/ink-check spec "$PACK" "$GOLDEN"
   done
