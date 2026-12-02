@@ -1048,8 +1048,6 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                     prompt_text.find("<|message_user|>") != std::string::npos) {
                     const std::string prefill_hdr = "<|message_model|><|content_text|>";
                     prompt_text += prefill_hdr;
-                    common_chat_input prime = common_chat_input_tokenize(st.vocab, prefill_hdr);
-                    chat_session.feed(prime);
                 }
             }
         } catch (const std::exception & e) {
@@ -1273,9 +1271,22 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         std::vector<int32_t> gen_toks;
         gen_toks.reserve((size_t) std::min(max_new, 4096));
         std::string raw_gen_tail;
-        bool forced_text_mode = false;
+        const bool prefilled_nothink = use_chat_session && !req.enable_thinking && req.oai_tools.empty() &&
+                                       prompt_text.size() >= 32 &&
+                                       prompt_text.compare(prompt_text.size() - 32, 32, "<|message_model|><|content_text|>") == 0;
+        bool forced_text_mode = prefilled_nothink;
         const char * forced_text_reason = nullptr;
-        const int think_cap = (max_new >= 512) ? (max_new - std::min(1536, max_new / 2)) : (max_new * 2 / 3);
+        int effort_think_cap = 1536;
+        if (req.reasoning_effort.find("minimal") != std::string::npos || req.reasoning_effort == "0.10" || req.reasoning_effort == "0.1") {
+            effort_think_cap = 512;
+        } else if (req.reasoning_effort.find("low") != std::string::npos || req.reasoning_effort == "0.20" || req.reasoning_effort == "0.2") {
+            effort_think_cap = 768;
+        } else if (req.reasoning_effort.find("high") != std::string::npos || req.reasoning_effort.find("max") != std::string::npos ||
+                   req.reasoning_effort == "0.9" || req.reasoning_effort == "0.90" || req.reasoning_effort == "0.99") {
+            effort_think_cap = 3072;
+        }
+        const int reserve_cap = (max_new >= 512) ? (max_new - std::min(1536, max_new / 2)) : (max_new * 2 / 3);
+        const int think_cap = std::max(64, std::min(effort_think_cap, reserve_cap));
 
         auto detect_repeat_loop = [](const std::vector<int32_t> & toks, int min_reps_multi) -> bool {
             const size_t n = toks.size();
@@ -1402,13 +1413,17 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
         const double t_dec0 = wall_now();
 
-        // Sample first token from prefill logits
-        TargetDist dist0 = build_target_dist(lg, nv, req.sample, hist);
+        // Sample first token from prefill logits (for prefilled_nothink, restrict token 0 to non-specials
+        // so the model cannot immediately emit <|end_message|> and jump back into thinking)
+        const int nv_first = prefilled_nothink ? std::min(nv, 199999) : nv;
+        TargetDist dist0 = build_target_dist(lg, nv_first, req.sample, hist);
         int32_t cur = sample_from_dist(dist0, rng);
         bool keep_going = accept_generated_token(cur);
         if (keep_going) {
             push_hist(cur);
         }
+
+        bool chat_session_finished = false;
 
         // Force-close thinking and transition straight into <|content_text|> if the model loops,
         // hits the thinking budget reserve, or stops right after thinking with zero output/tool_calls.
@@ -1438,14 +1453,17 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             for (int32_t bt : bridge_toks) push_hist(bt);
 
             // Finalize any pending thinking delta before switching to direct text mode
-            feed_chat_session(common_chat_input{}, false);
+            if (!chat_session_finished) {
+                feed_chat_session(common_chat_input{}, false);
+                chat_session_finished = true;
+            }
             forced_text_mode = true;
             forced_text_reason = reason;
             gen_toks.clear();
             pending_utf8.clear();
             finish_reason = "length";
 
-            TargetDist dist_ans = build_target_dist(lg2, nv, req.sample, hist);
+            TargetDist dist_ans = build_target_dist(lg2, std::min(nv, 199999), req.sample, hist);
             int32_t first_ans = sample_from_dist(dist_ans, rng);
             keep_going = accept_generated_token(first_ans);
             if (keep_going) {
@@ -1453,6 +1471,17 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 push_hist(cur);
             }
             return true;
+        };
+
+        auto maybe_recover_eog_after_think = [&]() {
+            if (keep_going || !client_alive || !use_chat_session || forced_text_mode || finish_reason != "stop") return;
+            if (!chat_session_finished) {
+                feed_chat_session(common_chat_input{}, false);
+                chat_session_finished = true;
+            }
+            if (!chat_msg.reasoning_content.empty() && chat_msg.content.empty() && chat_msg.tool_calls.empty()) {
+                force_transition_to_text(false, "eog_after_think");
+            }
         };
 
         while (keep_going && client_alive) {
@@ -1504,10 +1533,8 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 if (keep_going) {
                     cur = next_tok;
                     push_hist(cur);
-                } else if (finish_reason == "stop" && !chat_msg.reasoning_content.empty() &&
-                           chat_msg.content.empty() && chat_msg.tool_calls.empty()) {
-                    // Model emitted EOG right after thinking with zero answer & zero tool calls: recover!
-                    force_transition_to_text(false, "eog_after_think");
+                } else {
+                    maybe_recover_eog_after_think();
                 }
             } else {
                 int32_t batch[8];
@@ -1555,10 +1582,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                         push_hist(cur);
                     }
                 }
-                if (!keep_going && finish_reason == "stop" && !chat_msg.reasoning_content.empty() &&
-                    chat_msg.content.empty() && chat_msg.tool_calls.empty()) {
-                    force_transition_to_text(false, "eog_after_think");
-                }
+                maybe_recover_eog_after_think();
             }
 
             // Anti-loop & thinking-budget guards
@@ -1586,7 +1610,10 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                     pending_utf8.clear();
                 }
             } else if (use_chat_session) {
-                feed_chat_session(common_chat_input{}, false);
+                if (!chat_session_finished) {
+                    feed_chat_session(common_chat_input{}, false);
+                    chat_session_finished = true;
+                }
                 if (!chat_msg.tool_calls.empty()) {
                     finish_reason = "tool_calls";
                 }
