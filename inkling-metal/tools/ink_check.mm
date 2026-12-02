@@ -3,6 +3,7 @@
 //   ink-check greedy MODEL GOLDEN_JSON  greedy continuation vs the golden token ids
 #include "engine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 static std::vector<float> read_f32(const std::string & path, size_t n, bool is_i32) {
@@ -300,14 +302,16 @@ static int run_verify_bench(const char * model, const std::string & logits_file)
     return 0;
 }
 
-// spec MODEL LOGITS_FILE: 0-ms n-gram prompt-lookup speculative decoding (lossless greedy match!)
+// spec MODEL LOGITS_FILE: 0-ms longest-match multi-context suffix speculative decoding with online utility gating (100% lossless greedy match!)
 static int run_spec_bench(const char * model, const std::string & logits_file) {
     FILE * f = fopen(logits_file.c_str(), "rb");
     if (!f) { fprintf(stderr, "cannot read %s\n", logits_file.c_str()); return 1; }
     int32_t hdr[3]; fread(hdr, sizeof(hdr), 1, f);
     std::vector<int32_t> toks(hdr[0]); fread(toks.data(), 4, toks.size(), f); fclose(f);
     const int n_dec = getenv("INK_DECODE") ? atoi(getenv("INK_DECODE")) : 128;
-    const int max_draft = getenv("INK_DRAFT_K") ? std::min(3, std::max(1, atoi(getenv("INK_DRAFT_K")))) : 3;
+    const int max_draft = getenv("INK_DRAFT_K") ? std::min(7, std::max(1, atoi(getenv("INK_DRAFT_K")))) : 3;
+    const bool legacy_spec = getenv("INK_SPEC_LEGACY") && atoi(getenv("INK_SPEC_LEGACY")) != 0;
+    const bool adapt_gate  = !getenv("INK_SPEC_ADAPT") || atoi(getenv("INK_SPEC_ADAPT")) != 0;
     ink::Engine eng; std::string err;
     if (!eng.init(opts(model), err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
 
@@ -322,44 +326,119 @@ static int run_spec_bench(const char * model, const std::string & logits_file) {
     int32_t cur = argmax(lg);
     hist.push_back(cur);
 
+    // Hash-indexed bigram table: key = (tok[i-1] << 32) | tok[i] -> list of end indices i (gives O(1) longest-match lookup up to n=16!)
+    auto bg_key = [](int32_t a, int32_t b) -> uint64_t { return ((uint64_t)(uint32_t) a << 32) | (uint32_t) b; };
+    std::unordered_map<uint64_t, std::vector<int>> bg_idx;
+    bg_idx.reserve(hist.size() * 2 + 256);
+    for (int i = 1; i < (int) hist.size(); ++i) bg_idx[bg_key(hist[i - 1], hist[i])].push_back(i);
+    auto push_tok = [&](int32_t tok) {
+        if (!hist.empty()) bg_idx[bg_key(hist.back(), tok)].push_back((int) hist.size());
+        hist.push_back(tok);
+    };
+
+    // Online utility-gated dynamic draft length: tracks EWMA step time for T=1..8 and per-match-length acceptance
+    double lat_ewma[9] = {0.0, 0.055, 0.095, 0.130, 0.165, 0.210, 0.255, 0.300, 0.345};
+    bool   lat_seen[9] = {};
+    // Buckets by match length: 0 -> L=2 (deterministic), 1 -> L=3, 2 -> L=4, 3 -> L>=5
+    double acc_ewma[4] = {0.55, 0.68, 0.82, 0.90};
+    auto len_bucket = [](int L) { return L <= 2 ? 0 : (L == 3 ? 1 : (L == 4 ? 2 : 3)); };
+
     auto s0 = eng.stats();
     int generated = 1, n_steps = 0, n_spec_steps = 0, n_drafted = 0, n_accepted = 0;
     while (generated < n_dec) {
-        // 0-ms suffix match in history (require n >= 3 to avoid wasteful speculative misses on spurious bigrams)
         std::vector<int32_t> draft;
+        int match_len = 0;
         const int H = (int) hist.size();
-        for (int n = 4; n >= 3 && draft.empty(); --n) {
-            if (H <= n) continue;
-            for (int i = H - n - 1; i >= 0; --i) {
-                bool ok = true;
-                for (int j = 0; j < n; ++j) if (hist[i + j] != hist[H - n + j]) { ok = false; break; }
-                if (ok) {
-                    const int avail = std::min(max_draft, H - (i + n));
-                    for (int k = 0; k < avail && generated + (int) draft.size() < n_dec; ++k) draft.push_back(hist[i + n + k]);
-                    break;
+        if (legacy_spec) {
+            for (int n = 4; n >= 3 && draft.empty(); --n) {
+                if (H <= n) continue;
+                for (int i = H - n - 1; i >= 0; --i) {
+                    bool ok = true;
+                    for (int j = 0; j < n; ++j) if (hist[i + j] != hist[H - n + j]) { ok = false; break; }
+                    if (ok) {
+                        match_len = n;
+                        const int avail = std::min(max_draft, H - (i + n));
+                        for (int k = 0; k < avail && generated + (int) draft.size() < n_dec; ++k) draft.push_back(hist[i + n + k]);
+                        break;
+                    }
+                }
+            }
+        } else if (H >= 3) {
+            // Find the longest suffix match (up to L=16, breaking ties by most recent occurrence)
+            auto it = bg_idx.find(bg_key(hist[H - 2], hist[H - 1]));
+            if (it != bg_idx.end()) {
+                const auto & occ = it->second;
+                int best_end = -1, best_L = 0;
+                int bg_cnt = 0, bg_next = -1;
+                bool bg_det = true;
+                for (int idx = (int) occ.size() - 1; idx >= 0; --idx) {
+                    const int e = occ[idx];
+                    if (e >= H - 1) continue; // skip current tail itself
+                    // Track deterministic bigram continuations (L=2)
+                    if (e + 1 < H) {
+                        if (bg_cnt == 0) bg_next = hist[e + 1];
+                        else if (hist[e + 1] != bg_next) bg_det = false;
+                        bg_cnt++;
+                    }
+                    int L = 2;
+                    while (L < 16 && e - L >= 0 && H - 1 - L >= 0 && hist[e - L] == hist[H - 1 - L]) ++L;
+                    if (L > best_L) { best_L = L; best_end = e; if (L == 16) break; }
+                }
+                const bool allow_match = (best_L >= 3) || (best_L == 2 && bg_cnt >= 2 && bg_det);
+                if (allow_match && best_end >= 0 && best_end + 1 < H) {
+                    match_len = best_L;
+                    const int avail = std::min({max_draft, H - (best_end + 1), n_dec - generated});
+                    int chosen_d = avail;
+                    if (adapt_gate) {
+                        const double p = acc_ewma[len_bucket(best_L)];
+                        const double base_tps = 1.0 / std::max(1e-4, lat_ewma[1]);
+                        double best_tps = base_tps * 1.01; // require >=1% expected speedup to speculate
+                        chosen_d = 0;
+                        // Cap weak short matches so a low-confidence match never wastes a huge T=4..8 verify
+                        const int d_cap = (best_L <= 2) ? std::min(avail, 1) : (best_L == 3 ? std::min(avail, 2) : avail);
+                        double e_tok = 1.0, pj = 1.0;
+                        for (int d = 1; d <= d_cap; ++d) {
+                            pj *= p;
+                            e_tok += pj;
+                            const double tps = e_tok / std::max(1e-4, lat_ewma[1 + d]);
+                            if (tps > best_tps) { best_tps = tps; chosen_d = d; }
+                        }
+                    }
+                    for (int k = 0; k < chosen_d; ++k) draft.push_back(hist[best_end + 1 + k]);
                 }
             }
         }
         n_steps++;
+        const double ts0 = eng.stats().t_total;
         if (draft.empty()) {
             lg = eng.step(cur, true);
+            const double dt1 = eng.stats().t_total - ts0;
+            if (!lat_seen[1]) {
+                lat_ewma[1] = dt1; lat_seen[1] = true;
+                for (int t = 2; t <= 8; ++t) if (!lat_seen[t]) lat_ewma[t] = dt1 * (1.0 + 0.50 * (t - 1));
+            } else {
+                lat_ewma[1] = 0.8 * lat_ewma[1] + 0.2 * dt1;
+            }
             cur = argmax(lg);
-            hist.push_back(cur);
+            push_tok(cur);
             generated++;
         } else {
             n_spec_steps++;
             n_drafted += (int) draft.size();
-            int32_t batch[4];
+            int32_t batch[8];
             batch[0] = cur;
             for (size_t k = 0; k < draft.size(); ++k) batch[k + 1] = draft[k];
             const int T = 1 + (int) draft.size();
             const float * lgs = eng.eval_verify(batch, T);
+            const double dtT = eng.stats().t_total - ts0;
+            if (!lat_seen[T]) { lat_ewma[T] = dtT; lat_seen[T] = true; }
+            else              { lat_ewma[T] = 0.75 * lat_ewma[T] + 0.25 * dtT; }
             int acc = 0;
             int32_t next_tok = 0;
             for (int t = 0; t < T; ++t) {
                 const int32_t pred = argmax(lgs + (size_t) t * nvp);
                 if (t < (int) draft.size() && pred == draft[t]) {
-                    hist.push_back(pred);
+                    push_tok(pred);
                     acc++;
                     generated++;
                 } else {
@@ -369,10 +448,13 @@ static int run_spec_bench(const char * model, const std::string & logits_file) {
                 if (t == (int) draft.size()) next_tok = pred;
             }
             n_accepted += acc;
+            const int bkt = len_bucket(match_len);
+            const double step_rate = (double) acc / (double) draft.size();
+            acc_ewma[bkt] = 0.75 * acc_ewma[bkt] + 0.25 * step_rate;
             eng.rollback(acc + 1);
             if (generated < n_dec) {
                 cur = next_tok;
-                hist.push_back(cur);
+                push_tok(cur);
                 generated++;
             }
         }
@@ -382,6 +464,18 @@ static int run_spec_bench(const char * model, const std::string & logits_file) {
     printf("spec decode %d tok in %.2f s = %.2f tok/s (gpu %.2f s, steps %d, spec_steps %d, drafted %d, accepted %d = %.1f%%)\n",
            generated, dt, generated / dt, s1.t_gpu - s0.t_gpu, n_steps, n_spec_steps, n_drafted, n_accepted,
            100.0 * n_accepted / std::max(1, n_drafted));
+    if (getenv("INK_SPEC_VERIFY") && atoi(getenv("INK_SPEC_VERIFY")) != 0) {
+        eng.reset();
+        const float * lg2 = eng.eval(toks.data(), (int) toks.size(), true);
+        int32_t c2 = argmax(lg2);
+        int exact = (c2 == hist[toks.size()]) ? 1 : 0;
+        for (int g = 1; g < generated; ++g) {
+            lg2 = eng.step(c2, true);
+            c2 = argmax(lg2);
+            if (c2 == hist[toks.size() + g]) exact++;
+        }
+        printf("spec lossless verify: %d/%d exact token match vs sequential step()\n", exact, generated);
+    }
     return 0;
 }
 
@@ -426,9 +520,17 @@ static int run_pqual(const char * model, const std::string & path) {
         }
         kl += d; n++;
     }
-    printf("pqual (prefill %d tok in %.2f s = %.1f tok/s, read %.0f MiB) -> next %d pos: ppl %.3f (golden %.3f), top-1 %.1f%%, KL %.4f\n",
+    auto s2 = eng.stats();
+    const int dec_toks = std::max(1, (int)(s2.tokens - s1.tokens));
+    const double dec_dt = std::max(1e-6, s2.t_total - s1.t_total);
+    const double dec_gpu = (s2.t_gpu - s1.t_gpu) / dec_toks * 1e3;
+    const uint64_t dh = s2.hits - s1.hits, dm = s2.misses - s1.misses, dd = s2.deferred - s1.deferred;
+    const double dhr = 100.0 * dh / std::max<uint64_t>(1, dh + dm);
+    const double avg_k = (double) dh / (dec_toks * 48.0);
+    printf("pqual (prefill %d tok in %.2f s = %.1f tok/s, read %.0f MiB) -> next %d pos: ppl %.3f (golden %.3f), top-1 %.1f%%, KL %.4f | dec %.2f tok/s (gpu %.1f ms/tok, hit %.1f%%, def %.2f/tok, avg_k %.2f)\n",
            n_pf, s1.t_total - s0.t_total, n_pf / (s1.t_total - s0.t_total), (s1.bytes_read - s0.bytes_read) / 1048576.0,
-           n, std::exp(nll / n), std::exp(nll_g / n), 100.0 * top1 / n, kl / n);
+           n, std::exp(nll / n), std::exp(nll_g / n), 100.0 * top1 / n, kl / n,
+           dec_toks / dec_dt, dec_gpu, dhr, (double) dd / dec_toks, avg_k);
     return 0;
 }
 

@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 
 #include "engine.h"
+#include "cpu_hybrid.h"
 
 #include "ggml.h"
 #include "gguf.h"
@@ -67,6 +68,13 @@ struct Group {
     std::unique_ptr<std::atomic<int>[]> pending; // per slot: reads in flight
     std::list<int> lru;
     std::vector<std::list<int>::iterator> pos;
+    // S3-FIFO (alg=2) & Aged-LFU (alg=1) eviction metadata
+    std::vector<uint8_t>  freq;
+    std::vector<uint8_t>  in_main;
+    std::list<int>        q_small, q_main;
+    std::vector<std::list<int>::iterator> q_pos;
+    std::vector<float>    lfu_score;
+    std::vector<uint64_t> load_step;
     std::vector<int64_t> key_of;
     std::unordered_map<int64_t, int> slot_of;
 };
@@ -124,6 +132,10 @@ public:
     bool failed = false;
 private:
     void run() {
+#if defined(__APPLE__)
+        // Pin SSD I/O threads to Icestorm E-cores so background prefetches never preempt Firestorm P-core NEON compute!
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
         for (;;) {
             Job j;
             {
@@ -160,6 +172,15 @@ struct Engine::Impl {
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil;
     std::map<std::string, id<MTLComputePipelineState>> pso;
+    std::unordered_map<const char *, id<MTLComputePipelineState>> pso_lit; // fast pointer-keyed cache for kind==0 literals
+    id<MTLComputePipelineState> pso_mv_fast[GGML_TYPE_COUNT][9][2] = {};   // [type][nsg][mod4]
+    void clear_pso_caches() {
+        pso.clear();
+        pso_lit.clear();
+        for (int i = 0; i < GGML_TYPE_COUNT; ++i)
+            for (int j = 0; j < 9; ++j)
+                for (int k = 0; k < 2; ++k) pso_mv_fast[i][j][k] = nil;
+    }
     std::string shader_src;
     std::map<int, std::pair<int, int>> tune;                 // ggml_type -> (nr0, nsg)
     static const char * nr0_name(ggml_type t) {
@@ -189,12 +210,15 @@ struct Engine::Impl {
         return l;
     }
 
-    int fd = -1;
+    int fd = -1, fd_emb = -1;
     id<MTLBuffer> res = nil;
     std::vector<Layer> L;
     Wt tok_norm, output, output_norm, output_res_query;
-    uint64_t emb_off = 0; size_t emb_row = 0;          // token_embd stays on disk: one row read per token
+    uint64_t emb_off = 0; size_t emb_row = 0;          // token_embd stays on disk: hot prefix preloaded + OS-cached fd_emb
+    int emb_preload_n = getenv("INK_EMB_PRELOAD") ? std::max(0, atoi(getenv("INK_EMB_PRELOAD"))) : 16384;
+    std::vector<uint8_t> emb_preload;
     std::unordered_map<int32_t, std::vector<uint8_t>> emb_cache;
+    uint64_t emb_hits = 0, emb_misses = 0;
     float eps = 1e-6f, qk_clip = 0, rel_clip = 0, log_alpha = 0, situ_beta = 0, situ_lambda = 0, w_scale = 1, softcap = 0;
     int log_floor = 8192, rel_extent = 1024, n_vocab_pad = 0, n_vocab = 0, ring = N_SWA;
     std::vector<Group> groups;
@@ -222,6 +246,24 @@ struct Engine::Impl {
         memset(p, 0, bytes);
         if (lock && opt.mlock) mlock(p, bytes);
         return [dev newBufferWithBytesNoCopy:p length:bytes options:MTLResourceStorageModeShared deallocator:^(void * ptr, NSUInteger) { free(ptr); }];
+    }
+    id<MTLComputePipelineState> pipe_lit(const char * fn) {
+        auto it = pso_lit.find(fn);
+        if (it != pso_lit.end()) return it->second;
+        id<MTLComputePipelineState> p = pipe(std::string(fn));
+        pso_lit[fn] = p;
+        return p;
+    }
+    id<MTLComputePipelineState> pipe_mv(ggml_type t, int nsg, bool mod4, const std::string & suffix) {
+        const int ti = (int) t;
+        const int m4 = mod4 ? 1 : 0;
+        if (ti >= 0 && ti < GGML_TYPE_COUNT && nsg >= 0 && nsg <= 8) {
+            if (pso_mv_fast[ti][nsg][m4]) return pso_mv_fast[ti][nsg][m4];
+            id<MTLComputePipelineState> p = pipe(std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32" + suffix, 1, nsg);
+            pso_mv_fast[ti][nsg][m4] = p;
+            return p;
+        }
+        return pipe(std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32" + suffix, 1, nsg);
     }
     id<MTLComputePipelineState> pipe(const std::string & fn, int kind = 0, int nsg = 0, bool bci = false, bool bco = false) {
         const std::string key = fn + "#" + std::to_string(kind) + "#" + std::to_string(nsg) + "#" + std::to_string(bci) + std::to_string(bco);
@@ -305,7 +347,7 @@ struct Engine::Impl {
         a.ne10 = (int32_t) ne00; a.ne11 = 1; a.ne12 = 1;
         a.nb10 = 4; a.nb11 = 4 * ne00; a.nb12 = a.nb11; a.nb13 = a.nb11;
         a.ne0 = (int32_t) ne01; a.ne1 = 1; a.nr0 = p.nr0; a.r2 = 1; a.r3 = 1;
-        [enc setComputePipelineState:pipe(std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32" + p.suffix, 1, p.nsg)];
+        [enc setComputePipelineState:pipe_mv(t, p.nsg, (ne00 % 4) == 0, p.suffix)];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         [enc setBuffer:wb offset:woff atIndex:1];
         [enc setBuffer:xb offset:xoff atIndex:2];
@@ -338,21 +380,21 @@ struct Engine::Impl {
     // ggml mv with ne1 = T (Q4_0, Q4_K, Q8_0, Q3_K, F16 use zero-spill batched kernels reading W ONCE for T <= 8!)
     void mv_batch_ggml(id<MTLComputeCommandEncoder> enc, ggml_type t, int64_t ne00, int64_t ne01,
                        id<MTLBuffer> wb, size_t woff, id<MTLBuffer> xb, size_t xoff, int T, id<MTLBuffer> yb, size_t yoff,
-                       float q3k_softcap = 0.0f) {
+                       float q3k_softcap = 0.0f, int32_t q3k_dst_stride = 0) {
         if (t == GGML_TYPE_Q4_0 && T <= 8) {
             struct { int32_t ne00, ne01, T; uint64_t nb01; } a = {(int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00)};
             if (T == 2) {
-                [enc setComputePipelineState:pipe("ink_mv_q4_0_batch_t2")];
+                [enc setComputePipelineState:pipe_lit("ink_mv_q4_0_batch_t2")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((ne01 + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
             } else if (T <= 4) {
-                [enc setComputePipelineState:pipe("ink_mv_q4_0_batch")];
+                [enc setComputePipelineState:pipe_lit("ink_mv_q4_0_batch")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
             } else {
-                [enc setComputePipelineState:pipe("ink_mv_q4_0_batch_t8")];
+                [enc setComputePipelineState:pipe_lit("ink_mv_q4_0_batch_t8")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
@@ -362,12 +404,12 @@ struct Engine::Impl {
         if (t == GGML_TYPE_Q4_K && T <= 8) {
             struct { int32_t ne00, ne01, T; uint64_t nb01; } a = {(int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00)};
             if (T == 2) {
-                [enc setComputePipelineState:pipe("ink_mv_q4_K_batch_t2")];
+                [enc setComputePipelineState:pipe_lit("ink_mv_q4_K_batch_t2")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
             } else {
-                [enc setComputePipelineState:pipe("ink_mv_q4_K_batch")];
+                [enc setComputePipelineState:pipe_lit("ink_mv_q4_K_batch")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
@@ -376,22 +418,22 @@ struct Engine::Impl {
         }
         if (t == GGML_TYPE_Q8_0 && T <= 8) {
             struct { int32_t ne00, ne01, T; uint64_t nb01; } a = {(int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00)};
-            [enc setComputePipelineState:pipe("ink_mv_q8_0_batch")];
+            [enc setComputePipelineState:pipe_lit("ink_mv_q8_0_batch")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             return;
         }
         if (t == GGML_TYPE_Q3_K && T <= 8) {
-            struct { int32_t ne00, ne01, T; uint64_t nb01; float softcap; } a =
-                {(int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00), q3k_softcap};
+            struct { int32_t ne00, ne01, T, dst_stride; uint64_t nb01; float softcap; } a =
+                {(int32_t) ne00, (int32_t) ne01, T, q3k_dst_stride > 0 ? q3k_dst_stride : (int32_t) ne01, ggml_row_size(t, ne00), q3k_softcap};
             if (T == 2) {
-                [enc setComputePipelineState:pipe("ink_mv_q3_K_batch_t2")];
+                [enc setComputePipelineState:pipe_lit("ink_mv_q3_K_batch_t2")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
             } else {
-                [enc setComputePipelineState:pipe("ink_mv_q3_K_batch")];
+                [enc setComputePipelineState:pipe_lit("ink_mv_q3_K_batch")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((ne01 + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
@@ -400,7 +442,7 @@ struct Engine::Impl {
         }
         if (t == GGML_TYPE_F16 && T <= 8 && (ne00 % 4 == 0)) {
             struct { int32_t ne00, ne01, T; uint64_t nb01; } a = {(int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00)};
-            [enc setComputePipelineState:pipe("ink_mv_f16_batch")];
+            [enc setComputePipelineState:pipe_lit("ink_mv_f16_batch")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:wb offset:woff atIndex:1]; [enc setBuffer:xb offset:xoff atIndex:2]; [enc setBuffer:yb offset:yoff atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((ne01 + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
@@ -418,7 +460,7 @@ struct Engine::Impl {
         a.ne10 = (int32_t) ne00; a.ne11 = T; a.ne12 = 1;
         a.nb10 = 4; a.nb11 = 4 * ne00; a.nb12 = a.nb11 * T; a.nb13 = a.nb12;
         a.ne0 = (int32_t) ne01; a.ne1 = T; a.nr0 = p.nr0; a.r2 = 1; a.r3 = 1;
-        [enc setComputePipelineState:pipe(std::string("kernel_mul_mv_") + ggml_type_name(t) + "_f32" + p.suffix, 1, p.nsg)];
+        [enc setComputePipelineState:pipe_mv(t, p.nsg, (ne00 % 4) == 0, p.suffix)];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         [enc setBuffer:wb offset:woff atIndex:1];
         [enc setBuffer:xb offset:xoff atIndex:2];
@@ -463,7 +505,7 @@ struct Engine::Impl {
     struct EW { int32_t n; float f0, f1; int32_t i0, i1; };
     void ew(id<MTLComputeCommandEncoder> enc, const char * fn, EW a, std::initializer_list<id<MTLBuffer>> bufs,
             std::initializer_list<size_t> offs = {}) {
-        [enc setComputePipelineState:pipe(fn)];
+        [enc setComputePipelineState:pipe_lit(fn)];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         int i = 1; auto o = offs.begin();
         for (auto b : bufs) { [enc setBuffer:b offset:(o != offs.end() ? *o++ : 0) atIndex:i++]; }
@@ -475,7 +517,7 @@ struct Engine::Impl {
     void rmsnorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, size_t xo, const Wt * w, int w_rows, id<MTLBuffer> out, size_t oo,
                  int n, int nrows, float e, int o_stride = 0) {
         struct { int32_t n, nrows; float eps; int32_t has_w, w_rows, o_stride; } a = {n, nrows, e, w ? 1 : 0, w_rows, o_stride};
-        [enc setComputePipelineState:pipe("ink_rmsnorm")];
+        [enc setComputePipelineState:pipe_lit("ink_rmsnorm")];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         [enc setBuffer:x offset:xo atIndex:1];
         [enc setBuffer:(w ? res : x) offset:(w ? w->off : 0) atIndex:2];
@@ -484,7 +526,7 @@ struct Engine::Impl {
     }
     void l2clip(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, const Wt * s, int s_rows, int n, int nrows, float t) {
         struct { int32_t n, nrows; float eps; int32_t has_w, w_rows, o_stride; } a = {n, nrows, t, s ? 1 : 0, s_rows, 0};
-        [enc setComputePipelineState:pipe("ink_l2clip")];
+        [enc setComputePipelineState:pipe_lit("ink_l2clip")];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         [enc setBuffer:x offset:0 atIndex:1];
         [enc setBuffer:(s ? res : x) offset:(s ? s->off : 0) atIndex:2];
@@ -495,7 +537,7 @@ struct Engine::Impl {
         if (verify_mode && b_hist_trace) {
             struct { int32_t C, off, n_heads; float norm; int32_t T, ch_total, slot, n_slot; } a =
                 {C, off, n_heads, 1.0f / sqrtf((n_heads ? 2.0f : 1.0f) * N_CONV + 1.0f), T, N_CH, slot, N_SLOT};
-            [enc setComputePipelineState:pipe("ink_conv_trace")];
+            [enc setComputePipelineState:pipe_lit("ink_conv_trace")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:cur offset:0 atIndex:1];
             [enc setBuffer:res offset:w.off atIndex:2];
@@ -508,7 +550,7 @@ struct Engine::Impl {
         }
         struct { int32_t C, off, n_heads; float norm; int32_t T, ch_total; } a =
             {C, off, n_heads, 1.0f / sqrtf((n_heads ? 2.0f : 1.0f) * N_CONV + 1.0f), T, N_CH};
-        [enc setComputePipelineState:pipe("ink_conv")];
+        [enc setComputePipelineState:pipe_lit("ink_conv")];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         [enc setBuffer:cur offset:0 atIndex:1];
         [enc setBuffer:res offset:w.off atIndex:2];
@@ -525,7 +567,7 @@ struct Engine::Impl {
         for (size_t i = 0; i < idx.size(); ++i) ip[i] = idx[i];
         struct { int32_t n_states, n_embd, n_query; float scale; int32_t T, ub; } a =
             {(int32_t) idx.size(), N_EMBD, nq, 1.0f / sqrtf((float) N_EMBD), T, UB};
-        [enc setComputePipelineState:pipe("ink_mix")];
+        [enc setComputePipelineState:pipe_lit("ink_mix")];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         [enc setBuffer:b_arena offset:0 atIndex:1];
         [enc setBytes:ip length:sizeof(ip) atIndex:2];
@@ -568,17 +610,25 @@ struct Engine::Impl {
         fd = open(opt.model.c_str(), O_RDONLY);
         if (fd < 0) { err = "cannot open " + opt.model; return false; }
         fcntl(fd, F_NOCACHE, 1);
+        // Separate OS-cached fd for tiny 1.2 KB token_embd rows so unseen decode tokens don't stall 4ms on uncached SSD!
+        fd_emb = open(opt.model.c_str(), O_RDONLY);
+        if (fd_emb < 0) fd_emb = fd;
 
         std::map<std::string, Wt> W;
         size_t total = 0;
         const bool attn_q4      = getenv("INK_ATTN_Q4")      && atoi(getenv("INK_ATTN_Q4"))      != 0;
         const bool attn_q4k     = getenv("INK_ATTN_Q4K")     && atoi(getenv("INK_ATTN_Q4K"))     != 0;
+        const bool attn_q5k     = getenv("INK_ATTN_Q5K")     && atoi(getenv("INK_ATTN_Q5K"))     != 0;
+        const bool attn_q6k     = getenv("INK_ATTN_Q6K")     && atoi(getenv("INK_ATTN_Q6K"))     != 0;
+        const bool attn_mix     = getenv("INK_ATTN_MIX")     && atoi(getenv("INK_ATTN_MIX"))     != 0;
+        const bool ctrl_f16     = getenv("INK_CTRL_FP16")    && atoi(getenv("INK_CTRL_FP16"))    != 0;
         const bool ctrl_q8      = getenv("INK_CTRL_Q8")      && atoi(getenv("INK_CTRL_Q8"))      != 0;
         const bool ctrl_up_fp16 = getenv("INK_CTRL_UP_FP16") && atoi(getenv("INK_CTRL_UP_FP16")) != 0;
         const bool lm_q4        = getenv("INK_LM_Q4")        && atoi(getenv("INK_LM_Q4"))        != 0;
+        const bool lm_q4k       = getenv("INK_LM_Q4K")       && atoi(getenv("INK_LM_Q4K"))       != 0;
         const bool lm_q3        = getenv("INK_LM_Q3")        && atoi(getenv("INK_LM_Q3"))        != 0;
         const bool lm_q2        = getenv("INK_LM_Q2")        && atoi(getenv("INK_LM_Q2"))        != 0;
-        const ggml_type attn_target = attn_q4k ? GGML_TYPE_Q4_K : GGML_TYPE_Q4_0;
+        const ggml_type attn_target = attn_q6k ? GGML_TYPE_Q6_K : (attn_q5k ? GGML_TYPE_Q5_K : ((attn_q4k || attn_mix) ? GGML_TYPE_Q4_K : GGML_TYPE_Q4_0));
         struct Pending { uint64_t off; size_t dst; ggml_type src_t; ggml_type dst_t; size_t src_bytes; int64_t nrows, ncols; int conv; }; // conv: 0=copy, 1=f32->f16, 2=any->dst_t
         std::vector<Pending> pend;
         for (ggml_tensor * t = ggml_get_first_tensor(meta); t; t = ggml_get_next_tensor(meta, t)) {
@@ -612,19 +662,19 @@ struct Engine::Impl {
             const bool is_ctrl      = (name.find("_ctrl_") != std::string::npos && t->type == GGML_TYPE_F32);
             const bool is_router = (name.find("ffn_gate_inp.weight") != std::string::npos && t->type == GGML_TYPE_F32 && !pg_study && pf_K == 0);
             const bool is_lm   = (name == "output.weight");
+            int blk_il = -1;
+            if (name.rfind("blk.", 0) == 0) sscanf(name.c_str(), "blk.%d.", &blk_il);
+            const bool is_core_blk = (blk_il >= CORE_START && blk_il < CORE_END);
             int conv = 0;
             ggml_type dst_t = t->type;
-            const int64_t blk_align = attn_target == GGML_TYPE_Q4_K ? 256 : 32;
-            if ((attn_q4 || attn_q4k) && is_attn_proj && (t->ne[0] % blk_align == 0)) {
+            const int64_t blk_align = (attn_target == GGML_TYPE_Q4_0) ? 32 : 256;
+            if ((attn_q4 || attn_q4k || attn_q5k || attn_q6k || (attn_mix && is_core_blk)) && is_attn_proj && (t->ne[0] % blk_align == 0)) {
                 conv = 2; w.type = attn_target; dst_t = attn_target;
-            } else if (ctrl_up_fp16 && is_ctrl_up) {
-                conv = 1; w.type = GGML_TYPE_F16; dst_t = GGML_TYPE_F16;
-            } else if (ctrl_q8 && is_ctrl && (t->ne[0] % 32 == 0)) {
-                conv = 2; w.type = GGML_TYPE_Q8_0; dst_t = GGML_TYPE_Q8_0;
-            } else if ((attn_q4 || attn_q4k) && is_ctrl && (t->ne[0] % 32 == 0)) {
-                conv = 2; w.type = GGML_TYPE_Q4_0; dst_t = GGML_TYPE_Q4_0;
-            } else if ((lm_q4 || lm_q3 || lm_q2) && is_lm) {
-                const ggml_type lm_t = lm_q2 ? GGML_TYPE_Q2_K : (lm_q3 ? GGML_TYPE_Q3_K : GGML_TYPE_Q4_0);
+            } else if (!ctrl_f16 && !(ctrl_up_fp16 && is_ctrl_up) && (ctrl_q8 || attn_q4 || attn_q4k || attn_q5k || attn_q6k || attn_mix) && is_ctrl && (t->ne[0] % 32 == 0)) {
+                const ggml_type ct = ctrl_q8 ? GGML_TYPE_Q8_0 : ((!ctrl_up_fp16 && attn_target != GGML_TYPE_Q4_0 && (t->ne[0] % 256 == 0)) ? attn_target : GGML_TYPE_Q4_0);
+                conv = 2; w.type = ct; dst_t = ct;
+            } else if ((lm_q4 || lm_q4k || lm_q3 || lm_q2) && is_lm) {
+                const ggml_type lm_t = lm_q2 ? GGML_TYPE_Q2_K : (lm_q3 ? GGML_TYPE_Q3_K : (lm_q4k ? GGML_TYPE_Q4_K : GGML_TYPE_Q4_0));
                 conv = 2; w.type = lm_t; dst_t = lm_t;
             } else if (is_ctrl || is_router) {
                 conv = 1; w.type = GGML_TYPE_F16; dst_t = GGML_TYPE_F16;
@@ -715,13 +765,26 @@ struct Engine::Impl {
             if (s1.ok()) memcpy(e.gu_scale.data(), (uint8_t *) res.contents + s1.off, 4 * N_EXPERT);
             if (s2.ok()) memcpy(e.dn_scale.data(), (uint8_t *) res.contents + s2.off, 4 * N_EXPERT);
         }
+        if (emb_preload_n > 0 && emb_row > 0) {
+            const int n_pre = std::min(emb_preload_n, n_vocab);
+            emb_preload.resize((size_t) n_pre * emb_row);
+            size_t got = 0;
+            const size_t want = emb_preload.size();
+            while (got < want) {
+                const ssize_t r = pread(fd, emb_preload.data() + got, want - got, (off_t)(emb_off + got));
+                if (r <= 0) { emb_preload.clear(); break; }
+                got += (size_t) r;
+            }
+            if (opt.verbose && !emb_preload.empty())
+                fprintf(stderr, "ink: preloaded %d hot token embeddings (%.1f MiB)\n", n_pre, emb_preload.size() / 1048576.0);
+        }
         if (opt.verbose) fprintf(stderr, "ink: resident weights %.1f MiB (token_embd stays on disk)\n", total / 1048576.0);
         return true;
     }
 
     bool init_cache(std::string & err) {
         std::map<std::tuple<int, size_t, int, size_t>, int> gid;
-        std::vector<int> visits;
+        std::vector<int> visits, n_layers;
         for (int il = 0; il < N_PHYS; ++il) {
             ExpertSrc & e = L[il].ex;
             auto key = std::make_tuple((int) e.gu_type, e.gu_bytes, (int) e.dn_type, e.dn_bytes);
@@ -730,10 +793,11 @@ struct Engine::Impl {
                 Group gr; gr.gu_type = e.gu_type; gr.dn_type = e.dn_type; gr.gu_bytes = e.gu_bytes; gr.dn_bytes = e.dn_bytes;
                 gr.stride = e.gu_bytes + e.dn_bytes;
                 it = gid.emplace(key, (int) groups.size()).first;
-                groups.push_back(std::move(gr)); visits.push_back(0);
+                groups.push_back(std::move(gr)); visits.push_back(0); n_layers.push_back(0);
             }
             e.group = it->second;
             visits[it->second] += (il >= CORE_START && il < CORE_END) ? N_PASSES : 1;
+            n_layers[it->second] += 1;
         }
         double wsum = 0;
         for (size_t i = 0; i < groups.size(); ++i) wsum += (double) visits[i] * groups[i].stride;
@@ -741,6 +805,32 @@ struct Engine::Impl {
         std::vector<int> slots(groups.size(), 0);
         for (size_t i = 0; i < groups.size(); ++i) {
             slots[i] = std::max(N_USED + 1, (int) (budget * (visits[i] * groups[i].stride / wsum) / groups[i].stride));
+        }
+        // Cap any over-allocated group at n_layers[i]*N_EXPERT and redistribute surplus bytes to under-capped groups
+        {
+            size_t surplus = 0;
+            for (size_t i = 0; i < groups.size(); ++i) {
+                const int cap = n_layers[i] * N_EXPERT;
+                if (slots[i] > cap) {
+                    surplus += (size_t) (slots[i] - cap) * groups[i].stride;
+                    slots[i] = cap;
+                }
+            }
+            for (int iter = 0; iter < 4 && surplus > 0; ++iter) {
+                double rsum = 0;
+                for (size_t i = 0; i < groups.size(); ++i)
+                    if (slots[i] < n_layers[i] * N_EXPERT) rsum += (double) visits[i] * groups[i].stride;
+                if (rsum <= 0) break;
+                size_t given = 0;
+                for (size_t i = 0; i < groups.size(); ++i) {
+                    const int room = n_layers[i] * N_EXPERT - slots[i];
+                    if (room <= 0) continue;
+                    const int add = std::min(room, (int) ((double) surplus * (visits[i] * groups[i].stride / rsum) / groups[i].stride));
+                    if (add > 0) { slots[i] += add; given += (size_t) add * groups[i].stride; }
+                }
+                if (given == 0) break;
+                surplus = surplus > given ? surplus - given : 0;
+            }
         }
         // Ensure every core group (visits >= N_PASSES) fits at least 1 full layer (128 experts) to avoid mid-layer prefill chunking/thrashing
         if (budget >= (2048ULL << 20)) {
@@ -752,7 +842,6 @@ struct Engine::Impl {
                 }
             }
             if (extra_bytes > 0) {
-                // Trim from the largest group
                 size_t biggest = 0;
                 for (size_t i = 1; i < groups.size(); ++i) if (slots[i] > slots[biggest]) biggest = i;
                 const int trim = (int)((extra_bytes + groups[biggest].stride - 1) / groups[biggest].stride);
@@ -770,10 +859,18 @@ struct Engine::Impl {
             gr.pending.reset(new std::atomic<int>[gr.n_slots]);
             for (int s2 = 0; s2 < gr.n_slots; ++s2) gr.pending[s2] = 0;
             gr.pos.resize(gr.n_slots);
-            for (int s = 0; s < gr.n_slots; ++s) gr.pos[s] = gr.lru.insert(gr.lru.end(), s);
+            gr.freq.assign(gr.n_slots, 0);
+            gr.in_main.assign(gr.n_slots, 0);
+            gr.q_pos.resize(gr.n_slots);
+            gr.lfu_score.assign(gr.n_slots, 0.0f);
+            gr.load_step.assign(gr.n_slots, 0);
+            for (int s = 0; s < gr.n_slots; ++s) {
+                gr.pos[s] = gr.lru.insert(gr.lru.end(), s);
+                gr.q_pos[s] = gr.q_small.insert(gr.q_small.end(), s);
+            }
             used += gr.n_slots * gr.stride;
-            if (opt.verbose) fprintf(stderr, "ink: group %zu %s+%s, %d visits/token, %d slots (%.1f MiB)\n", i,
-                                     ggml_type_name(gr.gu_type), ggml_type_name(gr.dn_type), visits[i], gr.n_slots, gr.n_slots * gr.stride / 1048576.0);
+            if (opt.verbose) fprintf(stderr, "ink: group %zu %s+%s, %d layers (%d visits/tok), %d/%d slots (%.1f MiB)\n", i,
+                                     ggml_type_name(gr.gu_type), ggml_type_name(gr.dn_type), n_layers[i], visits[i], gr.n_slots, n_layers[i] * N_EXPERT, gr.n_slots * gr.stride / 1048576.0);
         }
         if (opt.verbose) fprintf(stderr, "ink: expert cache %.1f MiB\n", used / 1048576.0);
         return true;
@@ -831,6 +928,18 @@ struct Engine::Impl {
         b_gu_d = f(8 * N_USED * 2 * N_FF);
         b_h_d  = f(512 * N_FF);
         b_y_d  = f(512 * N_EMBD);
+        memset(b_y.contents, 0, b_y.length);
+        memset(b_y_d.contents, 0, b_y_d.length);
+        ev_gpu = [dev newSharedEvent];
+        ev_cpu = [dev newSharedEvent];
+        ev_gpu.signaledValue = 0;
+        ev_cpu.signaledValue = 0;
+        {
+            size_t max_gu = 0, max_dn = 0;
+            for (const auto & gr : groups) { max_gu = std::max(max_gu, gr.gu_bytes); max_dn = std::max(max_dn, gr.dn_bytes); }
+            rescue_gu_buf.resize(max_gu);
+            rescue_dn_buf.resize(max_dn);
+        }
         b_rows = f(n_slot_t * N_USED); b_wt = f(n_slot_t * N_USED); b_rscale = f(n_slot_t * N_USED); b_src = f(T * N_USED);
         b_moe = f(T * N_EMBD); b_msg = f(4 * T * N_EMBD); b_g = f(T * 2 * N_EMBD); b_gd = f(T * 64);
         b_g_c3 = f(3 * 8 * 2 * N_EMBD); b_gd_c3 = f(3 * 8 * 64);
@@ -857,11 +966,110 @@ struct Engine::Impl {
         return true;
     }
 
-    void reset() { n_past = 0; memset(hist.contents, 0, hist.length); for (auto & gr : groups) gr.core_fill = 0; }
+    void reset() {
+        n_past = 0;
+        memset(hist.contents, 0, hist.length);
+        for (auto & gr : groups) gr.core_fill = 0;
+        for (int i = 0; i < N_PHYS; ++i) prev_top0[i] = -1;
+        memset(last_lm_wait_s, 0, sizeof(last_lm_wait_s));
+    }
 
     // ---------------------------------------------------------- expert cache
-    // picks a slot to (re)fill: least recently used, not pinned, no read in flight
+    // Eviction algorithm: 0 = LRU (default), 1 = Aged-LFU + core boost, 2 = S3-FIFO + core boost
+    int      cache_alg = getenv("INK_CACHE_ALG") ? atoi(getenv("INK_CACHE_ALG")) : 0;
+    float    lfu_decay = getenv("INK_LFU_DECAY") ? (float) atof(getenv("INK_LFU_DECAY")) : 0.985f;
+    uint64_t decode_step = 0;
+
+    void cache_touch(Group & gr, int s, int ip, float boost = 1.0f) {
+        gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[s]);
+        const bool is_core = (ip >= CORE_START && ip < CORE_END);
+        if (cache_alg == 1) {
+            gr.lfu_score[s] += (is_core ? 1.5f : 1.0f) * boost;
+        } else if (cache_alg == 2) {
+            const uint8_t cap = is_core ? 5 : 3;
+            if (gr.freq[s] < cap) gr.freq[s]++;
+        }
+    }
+    void cache_insert(Group & gr, int s, int ip, bool from_prefill, float init_score = 1.0f) {
+        gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[s]);
+        const bool is_core = (ip >= CORE_START && ip < CORE_END);
+        if (cache_alg == 1) {
+            gr.lfu_score[s] = from_prefill ? std::max(1.5f, init_score * (is_core ? 1.5f : 1.0f))
+                                           : (is_core ? 1.25f : 0.85f);
+            gr.load_step[s] = decode_step;
+        } else if (cache_alg == 2) {
+            if (gr.in_main[s]) gr.q_main.erase(gr.q_pos[s]);
+            else               gr.q_small.erase(gr.q_pos[s]);
+            if (from_prefill) {
+                gr.in_main[s] = 1;
+                gr.freq[s] = is_core ? 3 : 1;
+                gr.q_pos[s] = gr.q_main.insert(gr.q_main.end(), s);
+            } else {
+                gr.in_main[s] = 0;
+                gr.freq[s] = 0;
+                gr.q_pos[s] = gr.q_small.insert(gr.q_small.end(), s);
+            }
+        }
+    }
+    void cache_decay() {
+        if (cache_alg != 1) return;
+        for (auto & gr : groups) {
+            for (int s = 0; s < gr.n_slots; ++s) gr.lfu_score[s] *= lfu_decay;
+        }
+    }
+    // picks a slot to (re)fill: respects cache_alg (LRU / Aged-LFU / S3-FIFO), never pinned, prefers no read in flight
     int victim(Group & gr, const std::vector<char> & pinned) {
+        if (cache_alg == 1) {
+            if (gr.slot_of.size() < (size_t) gr.n_slots) {
+                for (int s2 : gr.lru) if (!pinned[s2] && gr.key_of[s2] < 0 && gr.pending[s2].load() == 0) return s2;
+            }
+            int best = -1; float best_sc = 1e30f;
+            int fb = -1;   float fb_sc = 1e30f;
+            for (int s2 = 0; s2 < gr.n_slots; ++s2) {
+                if (pinned[s2] || gr.pending[s2].load() != 0) continue;
+                const float sc = gr.lfu_score[s2];
+                if (sc < fb_sc) { fb_sc = sc; fb = s2; }
+                if (decode_step >= gr.load_step[s2] + 2 && sc < best_sc) { best_sc = sc; best = s2; }
+            }
+            if (best >= 0) return best;
+            if (fb >= 0) return fb;
+        } else if (cache_alg == 2) {
+            if (gr.slot_of.size() < (size_t) gr.n_slots) {
+                for (int s2 : gr.q_small) if (!pinned[s2] && gr.key_of[s2] < 0 && gr.pending[s2].load() == 0) return s2;
+            }
+            const int small_target = std::max(N_USED * 2, gr.n_slots / 6);
+            size_t small_lim = gr.q_small.size();
+            while ((int) gr.q_small.size() > small_target && small_lim-- > 0) {
+                const int s = gr.q_small.front();
+                if (pinned[s] || gr.pending[s].load() != 0) {
+                    gr.q_small.splice(gr.q_small.end(), gr.q_small, gr.q_pos[s]);
+                    continue;
+                }
+                if (gr.freq[s] > 0) {
+                    gr.q_small.erase(gr.q_pos[s]);
+                    gr.in_main[s] = 1;
+                    gr.freq[s]--;
+                    gr.q_pos[s] = gr.q_main.insert(gr.q_main.end(), s);
+                } else {
+                    return s;
+                }
+            }
+            size_t main_lim = gr.q_main.size() * 7;
+            while (!gr.q_main.empty() && main_lim-- > 0) {
+                const int s = gr.q_main.front();
+                if (pinned[s] || gr.pending[s].load() != 0) {
+                    gr.q_main.splice(gr.q_main.end(), gr.q_main, gr.q_pos[s]);
+                    continue;
+                }
+                if (gr.freq[s] > 0) {
+                    gr.freq[s]--;
+                    gr.q_main.splice(gr.q_main.end(), gr.q_main, gr.q_pos[s]);
+                } else {
+                    return s;
+                }
+            }
+            for (int s2 : gr.q_small) if (!pinned[s2] && gr.pending[s2].load() == 0) return s2;
+        }
         for (int s2 : gr.lru) if (!pinned[s2] && gr.pending[s2].load() == 0) return s2;
         for (int s2 : gr.lru) if (!pinned[s2]) { io.wait(&gr.pending[s2]); return s2; }
         abort();
@@ -883,8 +1091,10 @@ struct Engine::Impl {
             const int64_t key = (int64_t) il * N_EXPERT + ex[i];
             auto it = gr.slot_of.find(key);
             int s2;
+            bool was_hit = false;
             if (it != gr.slot_of.end()) {
                 s2 = it->second;
+                was_hit = true;
                 if (gr.pending[s2].load() > 0) st.pf_inflight++;
                 else st.hits++;
             } else {
@@ -893,7 +1103,8 @@ struct Engine::Impl {
                 st.misses++;
             }
             pinned[s2] = 1;
-            gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[s2]);
+            if (was_hit) cache_touch(gr, s2, il);
+            else         cache_insert(gr, s2, il, false);
             slots[i] = s2;
         }
         const double t0 = now_s();
@@ -914,7 +1125,7 @@ struct Engine::Impl {
             const int s2 = victim(gr, pinned);
             pinned[s2] = 1;
             assign(gr, e, s2, key, ex[i], false);
-            gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[s2]);   // treat as recently used so it survives until used
+            cache_insert(gr, s2, il, false);
             st.pf_issued++;
         }
     }
@@ -989,7 +1200,7 @@ struct Engine::Impl {
             if (gr.key_of[slot] >= 0) gr.slot_of.erase(gr.key_of[slot]);
             gr.key_of[slot] = key; gr.slot_of[key] = slot;
             pinned[slot] = 1;
-            gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[slot]);
+            cache_insert(gr, slot, ip, true);
             st.misses++; st.bytes_read += gr.stride;
             const bool cont = run_n > 0 && ex == prev_ex + 1 && slot == prev_s + 1;
             if (!cont) { flush(); run_ex = ex; run_s = slot; }
@@ -1048,6 +1259,7 @@ struct Engine::Impl {
             if (it != gr.slot_of.end()) {
                 slots[i] = it->second; pinned[it->second] = 1;
                 if (gr.pending[it->second].load() > 0) st.pf_inflight++; else st.hits++;
+                cache_touch(gr, slots[i], il, 1.5f);
             } else { slots[i] = -1; miss.push_back(i); }
         }
         std::vector<IOPool::Job> jobs;
@@ -1104,7 +1316,7 @@ struct Engine::Impl {
         }
         flush();
         gr.next_run = loop_pin ? (s % scratch_sz) : (s % gr.n_slots);
-        for (int i = 0; i < n; ++i) gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[slots[i]]);
+        for (int i : miss) cache_insert(gr, slots[i], il, true);
         std::sort(jobs.begin(), jobs.end(), [](const IOPool::Job & a, const IOPool::Job & b) { return a.off < b.off; });
         const double t0 = now_s();
         if (!io.run_all(jobs)) { fprintf(stderr, "ink: expert read failed\n"); abort(); }
@@ -1116,6 +1328,40 @@ struct Engine::Impl {
     // ---------------------------------------------------------- command buffers
     id<MTLCommandBuffer> cb = nil;
     id<MTLComputeCommandEncoder> enc = nil;
+    id<MTLSharedEvent> ev_gpu = nil, ev_cpu = nil;
+    uint64_t ev_seq = 0;
+    double last_lm_wait_s[9] = {};
+    ink_cpu::PCorePool cpu_pool;
+    ink_cpu::PackedX cpu_px;
+    std::vector<uint8_t> rescue_gu_buf, rescue_dn_buf;
+
+    int   cpu_experts         = getenv("INK_CPU_EXPERTS")         ? std::max(0, std::min(N_USED - 1, atoi(getenv("INK_CPU_EXPERTS")))) : 0;
+    int   cpu_experts_max_ctx = getenv("INK_CPU_EXPERTS_MAX_CTX") ? std::max(0, atoi(getenv("INK_CPU_EXPERTS_MAX_CTX"))) : 768; // 0 = unlimited
+    int   cpu_threads         = getenv("INK_CPU_THREADS")         ? std::max(1, std::min(8, atoi(getenv("INK_CPU_THREADS")))) : 4;
+    float cpu_rescue_tau      = getenv("INK_CPU_RESCUE_TAU")      ? (float) atof(getenv("INK_CPU_RESCUE_TAU")) : 0.0f;
+    int   cpu_lm_pct          = getenv("INK_CPU_LM_PCT")          ? std::max(0, std::min(60, atoi(getenv("INK_CPU_LM_PCT")))) : 0;
+    int   cpu_group_mask      = getenv("INK_CPU_GROUP_MASK")      ? atoi(getenv("INK_CPU_GROUP_MASK")) : 0; // 0 = all groups
+    int   cpu_sleep_ms        = getenv("INK_CPU_SLEEP_MS")        ? std::max(0, atoi(getenv("INK_CPU_SLEEP_MS"))) : 0; // 0 = tight spin (proven fastest)
+    bool  cpu_sdot            = !getenv("INK_CPU_SDOT") || atoi(getenv("INK_CPU_SDOT")) != 0;         // 1 = NEON SDOT Q3_K LM-head
+    bool  cpu_moe_sdot        = getenv("INK_CPU_MOE_SDOT") && atoi(getenv("INK_CPU_MOE_SDOT")) != 0;  // 1 = NEON SDOT IQ2+Q2_0 MoE
+    bool  cpu_prof            = getenv("INK_CPU_PROF") && atoi(getenv("INK_CPU_PROF")) != 0;
+
+    struct CpuJob {
+        int il, ip, eff_topk, cpu_k;
+        uint64_t seq;
+        bool is_lm;
+        int lm_r0, lm_r1, lm_T;
+    };
+    std::vector<CpuJob> cpu_jobs;
+    uint64_t cpu_tok_n = 0, cpu_exp_n = 0, cpu_rescue_ram = 0, cpu_rescue_ssd = 0;
+    double   cpu_t_compute = 0, cpu_t_wait_gpu = 0, cpu_t_rescue_io = 0, cpu_t_lm = 0;
+    uint64_t dec_gap_n = 0;
+    double   dec_t_pre = 0, dec_t_sync = 0, dec_t_emb = 0, dec_t_enc = 0, dec_t_wait = 0, dec_t_gpu = 0, dec_t_post = 0;
+
+    void ensure_cpu_pool() {
+        if (cpu_pool.num_threads() != cpu_threads) cpu_pool.start(cpu_threads);
+    }
+
     bool use_concurrent = !getenv("INK_SERIAL") || atoi(getenv("INK_SERIAL")) == 0;
     void begin() {
         cb = [queue commandBuffer];
@@ -1128,7 +1374,144 @@ struct Engine::Impl {
         st.n_cb++;
         enc = nil; cb = nil;
     }
+    void run_cpu_jobs_during_cb() {
+        ensure_cpu_pool();
+        const bool lm_only = (cpu_jobs.size() == 1 && cpu_jobs[0].is_lm);
+        if (!lm_only) cpu_pool.begin_active();
+        [enc endEncoding];
+        [cb commit];
+        const double tw0 = now_s();
+        for (size_t ji = 0; ji < cpu_jobs.size(); ++ji) {
+            const auto & job = cpu_jobs[ji];
+            const double ts0 = now_s();
+            const int lmt = (lm_only && job.lm_T >= 1 && job.lm_T <= 8) ? job.lm_T : 0;
+            if (lmt > 0 && cpu_sleep_ms > 0) {
+                const double est = last_lm_wait_s[lmt];
+                const double margin = cpu_sleep_ms * 1e-3;
+                if (est > margin + 0.002) {
+                    const double sleep_s = std::min(est - margin, est * 0.85);
+                    if (sleep_s > 0.002) usleep((useconds_t)(sleep_s * 1e6));
+                }
+            }
+            while (ev_gpu.signaledValue < job.seq) {
+                const MTLCommandBufferStatus s = cb.status;
+                if (s == MTLCommandBufferStatusError || s == MTLCommandBufferStatusCompleted) break;
+#if defined(__aarch64__)
+                __asm__ __volatile__("yield" ::: "memory");
+#endif
+            }
+            const double ts1 = now_s();
+            cpu_t_wait_gpu += (ts1 - ts0);
+            if (lmt > 0) {
+                const double w = ts1 - ts0;
+                double & est = last_lm_wait_s[lmt];
+                if (est == 0.0) est = w;
+                else if (w < est) est = 0.5 * est + 0.5 * w;
+                else              est = 0.9 * est + 0.1 * w;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+
+            if (job.is_lm) {
+                if (lm_only) cpu_pool.begin_active();
+                if (job.lm_T > 1) {
+                    cpu_pool.run_q3k_lm_batch(
+                        (const uint8_t *) res.contents + output.off,
+                        ggml_row_size(output.type, N_EMBD), N_EMBD, job.lm_T, n_vocab_pad,
+                        job.lm_r0, job.lm_r1,
+                        (const float *) b_x.contents, softcap,
+                        (float *) b_logits.contents);
+                } else {
+                    cpu_pool.run_q3k_lm_slice(
+                        (const uint8_t *) res.contents + output.off,
+                        ggml_row_size(output.type, N_EMBD), N_EMBD,
+                        job.lm_r0, job.lm_r1,
+                        (const float *) b_x.contents, softcap,
+                        (float *) b_logits.contents, cpu_sdot);
+                }
+                if (lm_only) cpu_pool.end_active();
+                cpu_t_lm += (now_s() - ts1);
+                continue;
+            }
+
+            const Layer & l = L[job.ip];
+            const ExpertSrc & e = l.ex;
+            const Group & gr = groups[e.group];
+            const size_t gu_nb01 = ggml_row_size(gr.gu_type, N_EMBD);
+            const size_t dn_nb01 = ggml_row_size(gr.dn_type, N_FF);
+            const int32_t * ids = (const int32_t *) b_ids.contents + (size_t) job.il * N_USED;
+            const float   * rsc = (const float *) b_rscale.contents + (size_t) job.il * N_USED;
+            const int gpu_k = job.eff_topk - job.cpu_k;
+
+            bool any = false;
+            for (int k = gpu_k; k < job.eff_topk; ++k) if (ids[k] != -1) { any = true; break; }
+            if (any) {
+                if (cpu_moe_sdot && gr.gu_type != GGML_TYPE_IQ1_S) cpu_px.pack_q8((const float *) b_x.contents, N_EMBD);
+                else                                               cpu_px.pack((const float *) b_x.contents, N_EMBD);
+                for (int k = gpu_k; k < job.eff_topk; ++k) {
+                    const int32_t sl = ids[k];
+                    if (sl == -1) continue;
+                    float * y_dst = (float *) b_y_d.contents + (size_t) k * N_EMBD;
+                    if (sl >= 0) {
+                        cpu_pool.run_expert(
+                            gr.gu_type, (const uint8_t *) gr.gu_bank.contents + (size_t) sl * gr.gu_bytes, gu_nb01,
+                            gr.dn_type, (const uint8_t *) gr.dn_bank.contents + (size_t) sl * gr.dn_bytes, dn_nb01,
+                            N_EMBD, N_FF, rsc[k], situ_beta, situ_lambda, cpu_px, y_dst, cpu_moe_sdot);
+                        cpu_exp_n++;
+                    } else {
+                        const int ex = -sl - 2;
+                        const int64_t key = (int64_t) job.ip * N_EXPERT + ex;
+                        auto it = gr.slot_of.find(key);
+                        if (it != gr.slot_of.end() && gr.pending[it->second].load() == 0) {
+                            const int s2 = it->second;
+                            cpu_pool.run_expert(
+                                gr.gu_type, (const uint8_t *) gr.gu_bank.contents + (size_t) s2 * gr.gu_bytes, gu_nb01,
+                                gr.dn_type, (const uint8_t *) gr.dn_bank.contents + (size_t) s2 * gr.dn_bytes, dn_nb01,
+                                N_EMBD, N_FF, rsc[k], situ_beta, situ_lambda, cpu_px, y_dst, cpu_moe_sdot);
+                            cpu_rescue_ram++;
+                            cpu_exp_n++;
+                        } else {
+                            const double tio0 = now_s();
+                            std::vector<IOPool::Job> rjobs;
+                            const size_t gu_half = (e.gu_bytes / 2 + 4095) & ~(size_t) 4095;
+                            const size_t dn_half = (e.dn_bytes / 2 + 4095) & ~(size_t) 4095;
+                            rjobs.push_back({fd, e.gu_off + (uint64_t) ex * e.gu_bytes, gu_half, rescue_gu_buf.data()});
+                            rjobs.push_back({fd, e.gu_off + (uint64_t) ex * e.gu_bytes + gu_half, e.gu_bytes - gu_half, rescue_gu_buf.data() + gu_half});
+                            rjobs.push_back({fd, e.dn_off + (uint64_t) ex * e.dn_bytes, dn_half, rescue_dn_buf.data()});
+                            rjobs.push_back({fd, e.dn_off + (uint64_t) ex * e.dn_bytes + dn_half, e.dn_bytes - dn_half, rescue_dn_buf.data() + dn_half});
+                            io.run_all(rjobs);
+                            cpu_t_rescue_io += (now_s() - tio0);
+                            st.bytes_read += e.gu_bytes + e.dn_bytes;
+                            cpu_pool.run_expert(
+                                gr.gu_type, rescue_gu_buf.data(), gu_nb01,
+                                gr.dn_type, rescue_dn_buf.data(), dn_nb01,
+                                N_EMBD, N_FF, rsc[k], situ_beta, situ_lambda, cpu_px, y_dst, cpu_moe_sdot);
+                            cpu_rescue_ssd++;
+                            cpu_exp_n++;
+                        }
+                    }
+                }
+            }
+            cpu_t_compute += (now_s() - ts1);
+            std::atomic_thread_fence(std::memory_order_release);
+            ev_cpu.signaledValue = job.seq;
+        }
+        if (!lm_only) cpu_pool.end_active();
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            fprintf(stderr, "ink: Metal CB error (hybrid): %s\n", cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+        }
+        st.t_wait += now_s() - tw0;
+        st.t_gpu += cb.GPUEndTime - cb.GPUStartTime;
+        st.n_cb++;
+        cpu_tok_n++;
+        cpu_jobs.clear();
+        enc = nil; cb = nil;
+    }
     void end_wait() {
+        if (!cpu_jobs.empty()) {
+            run_cpu_jobs_during_cb();
+            return;
+        }
         [enc endEncoding]; [cb commit];
         const double t0 = now_s();
         [cb waitUntilCompleted];
@@ -1150,8 +1533,31 @@ struct Engine::Impl {
     int n_passes = getenv("INK_PASSES") ? std::max(1, std::min(N_PASSES, atoi(getenv("INK_PASSES")))) : N_PASSES;
     float defer_tau = getenv("INK_DEFER") ? (float) atof(getenv("INK_DEFER")) : 0.0f;
     float cache_prior = getenv("INK_CACHE_PRIOR") ? (float) atof(getenv("INK_CACHE_PRIOR")) : 0.0f;
+    float cache_prior_core = getenv("INK_PRIOR_CORE") ? (float) atof(getenv("INK_PRIOR_CORE")) : -1.0f;
     float prob_tau = getenv("INK_PROB_TAU") ? (float) atof(getenv("INK_PROB_TAU")) : 0.0f;
+    float top_p    = getenv("INK_TOP_P")    ? (float) atof(getenv("INK_TOP_P"))    : 0.0f;
+    float top_p_p0 = getenv("INK_TOP_P_P0") ? (float) atof(getenv("INK_TOP_P_P0")) : -1.0f;
+    float top_p_p1 = getenv("INK_TOP_P_P1") ? (float) atof(getenv("INK_TOP_P_P1")) : -1.0f;
+    float top_p_p2 = getenv("INK_TOP_P_P2") ? (float) atof(getenv("INK_TOP_P_P2")) : -1.0f;
+    float top_p_pre  = getenv("INK_TOP_P_PRE")  ? (float) atof(getenv("INK_TOP_P_PRE"))  : -1.0f;
+    float top_p_coda = getenv("INK_TOP_P_CODA") ? (float) atof(getenv("INK_TOP_P_CODA")) : -1.0f;
     int   min_k    = getenv("INK_MIN_K")    ? atoi(getenv("INK_MIN_K")) : 4;
+    int   min_k_p0 = getenv("INK_MIN_K_P0") ? atoi(getenv("INK_MIN_K_P0")) : -1;
+    int   min_k_p1 = getenv("INK_MIN_K_P1") ? atoi(getenv("INK_MIN_K_P1")) : -1;
+    int   min_k_p2 = getenv("INK_MIN_K_P2") ? atoi(getenv("INK_MIN_K_P2")) : -1;
+    int   topk_p0  = getenv("INK_TOPK_P0")  ? std::max(1, std::min(N_USED, atoi(getenv("INK_TOPK_P0")))) : -1;
+    int   topk_p1  = getenv("INK_TOPK_P1")  ? std::max(1, std::min(N_USED, atoi(getenv("INK_TOPK_P1")))) : -1;
+    int   topk_p2  = getenv("INK_TOPK_P2")  ? std::max(1, std::min(N_USED, atoi(getenv("INK_TOPK_P2")))) : -1;
+    bool  protect_p0 = getenv("INK_PROTECT_P0") && atoi(getenv("INK_PROTECT_P0")) != 0;
+    bool  protect_p2 = getenv("INK_PROTECT_P2") && atoi(getenv("INK_PROTECT_P2")) != 0;
+    bool  res_top_p  = getenv("INK_RES_TOP_P")  && atoi(getenv("INK_RES_TOP_P"))  != 0;
+    int   coact_pf   = getenv("INK_COACT_PF")   ? atoi(getenv("INK_COACT_PF")) : 0;
+    std::vector<uint8_t> trans_tbl;
+    int   prev_top0[N_PHYS] = {};
+    float miss_sub_ratio = getenv("INK_MISS_SUB_RATIO") ? (float) atof(getenv("INK_MISS_SUB_RATIO"))
+                         : ((getenv("INK_MISS_DROP") && atoi(getenv("INK_MISS_DROP")) != 0) ? 100.0f : -1.0f);
+    int   miss_min_res = getenv("INK_MISS_MIN_RES") ? std::max(1, std::min(N_USED, atoi(getenv("INK_MISS_MIN_RES")))) : 1;
+    bool  pf_prio = getenv("INK_PF_PRIO") ? (atoi(getenv("INK_PF_PRIO")) != 0) : (cache_alg > 0 || miss_sub_ratio >= 0.0f);
     int   prefill_cap = getenv("INK_PREFILL_CAP") ? std::max(N_USED, std::min(N_EXPERT, atoi(getenv("INK_PREFILL_CAP")))) : N_EXPERT;
     int   prefill_topk = getenv("INK_PREFILL_TOPK") ? std::max(1, std::min(N_USED, atoi(getenv("INK_PREFILL_TOPK")))) : 0;
     bool  core_tau = getenv("INK_CORE_TAU") && atoi(getenv("INK_CORE_TAU")) != 0;
@@ -1206,7 +1612,7 @@ struct Engine::Impl {
     void ctrl_down_dispatch(const Wt & w, id<MTLBuffer> gb, size_t goff, id<MTLBuffer> gdb, size_t gdoff, int T) {
         if (T == 1 && w.type == GGML_TYPE_Q4_0) {
             struct { int32_t ne00, ne01; uint64_t nb01; } a = {(int32_t) w.ne[0], (int32_t) w.ne[1], ggml_row_size(w.type, w.ne[0])};
-            [enc setComputePipelineState:pipe("ink_ctrl_down_q4_0")];
+            [enc setComputePipelineState:pipe_lit("ink_ctrl_down_q4_0")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:res offset:w.off atIndex:1];
             [enc setBuffer:gb offset:goff atIndex:2];
@@ -1222,7 +1628,7 @@ struct Engine::Impl {
         struct { int32_t ne01, T; uint64_t nb01; } a = {(int32_t) wg.ne[1], T, ggml_row_size(wg.type, wg.ne[0])};
         const char * fn = wg.type == GGML_TYPE_Q4_0 ? "ink_ctrl_up_mix_q4_0"
                         : (wg.type == GGML_TYPE_Q8_0 ? "ink_ctrl_up_mix_q8_0" : "ink_ctrl_up_mix_f16");
-        [enc setComputePipelineState:pipe(fn)];
+        [enc setComputePipelineState:pipe_lit(fn)];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         [enc setBuffer:res offset:wg.off atIndex:1];
         [enc setBuffer:res offset:wf.off atIndex:2];
@@ -1251,7 +1657,7 @@ struct Engine::Impl {
         proj(enc, l.ctrl_forget[c], b_gd, T, b_forget);
         bar();
         EW a = {T * N_EMBD, 0, 0, 0, 0};
-        [enc setComputePipelineState:pipe("ink_control_mix")];
+        [enc setComputePipelineState:pipe_lit("ink_control_mix")];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         [enc setBuffer:xb offset:0 atIndex:1]; [enc setBuffer:b_msg offset:msg_off atIndex:2];
         [enc setBuffer:b_gain offset:0 atIndex:3]; [enc setBuffer:b_forget offset:0 atIndex:4]; [enc setBuffer:xb offset:0 atIndex:5];
@@ -1345,7 +1751,7 @@ struct Engine::Impl {
             };
             const int tot = qa.n0 + qa.n1 + qa.n2 + qa.n3 + qa.n4;
             const bool is_q4 = (l.wq.type == GGML_TYPE_Q4_0);
-            [enc setComputePipelineState:pipe(is_q4 ? "ink_mv_q4_0_qgr" : "ink_mv_q4_K_qgr")];
+            [enc setComputePipelineState:pipe_lit(is_q4 ? "ink_mv_q4_0_qgr" : "ink_mv_q4_K_qgr")];
             [enc setBytes:&qa length:sizeof(qa) atIndex:0];
             [enc setBuffer:res offset:0 atIndex:1];
             [enc setBuffer:in[0] offset:0 atIndex:2];
@@ -1379,7 +1785,7 @@ struct Engine::Impl {
             {
                 struct { int32_t n, nrows; float eps; int32_t has_w, w_rows; float log_alpha, pos0; int32_t log_floor, n_heads_row; } a =
                     {HEAD_DIM, T * N_HEAD, qk_clip, 1, N_HEAD, eff_alpha, (float) pos0, log_floor, N_HEAD};
-                [enc setComputePipelineState:pipe("ink_l2clip_tau")];
+                [enc setComputePipelineState:pipe_lit("ink_l2clip_tau")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_q offset:0 atIndex:1];
                 [enc setBuffer:res offset:l.q_clip.off atIndex:2];
@@ -1388,7 +1794,7 @@ struct Engine::Impl {
             {
                 struct { int32_t n, nrows; float eps; int32_t has_w, w_rows; float log_alpha, pos0; int32_t log_floor, n_heads_row; } a =
                     {N_REL, T * N_HEAD, rel_clip, 1, N_HEAD, eff_alpha, (float) pos0, log_floor, N_HEAD};
-                [enc setComputePipelineState:pipe("ink_l2clip_tau")];
+                [enc setComputePipelineState:pipe_lit("ink_l2clip_tau")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_r offset:0 atIndex:1];
                 [enc setBuffer:res offset:l.rel_clip.off atIndex:2];
@@ -1400,7 +1806,7 @@ struct Engine::Impl {
             {
                 struct { int32_t C, off, n_heads; float norm; int32_t T, ch_total, slot, n_slot, has_trace, cell0, ring, is_v; float eps_or_clip; } a =
                     {KV_W, OFF_K, swa ? 0 : N_HEAD_KV, kv_norm, T, N_CH, il, N_SLOT, has_tr, cell0, rg, 0, qk_clip};
-                [enc setComputePipelineState:pipe("ink_conv_kv_fused")];
+                [enc setComputePipelineState:pipe_lit("ink_conv_kv_fused")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_kpre offset:0 atIndex:1];
                 [enc setBuffer:res offset:l.k_conv.off atIndex:2];
@@ -1413,7 +1819,7 @@ struct Engine::Impl {
             {
                 struct { int32_t C, off, n_heads; float norm; int32_t T, ch_total, slot, n_slot, has_trace, cell0, ring, is_v; float eps_or_clip; } a =
                     {KV_W, OFF_V, swa ? 0 : N_HEAD_KV, kv_norm, T, N_CH, il, N_SLOT, has_tr, cell0, rg, 1, eps};
-                [enc setComputePipelineState:pipe("ink_conv_kv_fused")];
+                [enc setComputePipelineState:pipe_lit("ink_conv_kv_fused")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_vpre offset:0 atIndex:1];
                 [enc setBuffer:res offset:l.v_conv.off atIndex:2];
@@ -1443,7 +1849,7 @@ struct Engine::Impl {
             tag("kv_store");
             {
                 struct { int32_t width, cell0, ring, T; } a = {KV_W, swa ? pos0 % ring : pos0, rg, T};
-                [enc setComputePipelineState:pipe("ink_kv_store")];
+                [enc setComputePipelineState:pipe_lit("ink_kv_store")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
                 [enc setBuffer:kc[il] offset:0 atIndex:3]; [enc setBuffer:vc[il] offset:0 atIndex:4];
@@ -1461,7 +1867,7 @@ struct Engine::Impl {
             const bool use_fa2 = (T >= 32) && (!getenv("INK_FA2") || atoi(getenv("INK_FA2")) != 0);
             if (use_fa2) {
                 const int32_t T32 = T;
-                [enc setComputePipelineState:pipe("ink_attn_fa2")];
+                [enc setComputePipelineState:pipe_lit("ink_attn_fa2")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_q offset:0 atIndex:1];
                 [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
@@ -1471,7 +1877,7 @@ struct Engine::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake(N_HEAD, (T + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             } else if (T >= 16) {
                 const int32_t T32 = T;
-                [enc setComputePipelineState:pipe("ink_attn_prefill")];
+                [enc setComputePipelineState:pipe_lit("ink_attn_prefill")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_q offset:0 atIndex:1];
                 [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
@@ -1482,7 +1888,7 @@ struct Engine::Impl {
             } else {
                 const int32_t apply_g = fused_dense ? 1 : 0;
                 gate_fused = (apply_g != 0);
-                [enc setComputePipelineState:pipe("ink_attn")];
+                [enc setComputePipelineState:pipe_lit("ink_attn")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_q offset:0 atIndex:1];
                 [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
@@ -1507,7 +1913,7 @@ struct Engine::Impl {
             const int32_t has_tr = (verify_mode && b_hist_trace) ? 1 : 0;
             struct { int32_t C, off; float norm; int32_t ch_total, slot, has_trace, add_res; float eps; } a =
                 {N_EMBD, OFF_ATTN, 1.0f / sqrtf((float) N_CONV + 1.0f), N_CH, il, has_tr, (ip % BLOCK == 0) ? 0 : 1, 1e-6f};
-            [enc setComputePipelineState:pipe("ink_post_conv_res_norm_t1")];
+            [enc setComputePipelineState:pipe_lit("ink_post_conv_res_norm_t1")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:b_o offset:0 atIndex:1];
             [enc setBuffer:res offset:l.post_conv.off atIndex:2];
@@ -1573,7 +1979,7 @@ struct Engine::Impl {
             const int32_t has_tr = (verify_mode && b_hist_trace) ? 1 : 0;
             struct { int32_t C, off; float norm; int32_t ch_total, slot, has_trace, add_res; float eps; } a =
                 {N_EMBD, OFF_FFN, 1.0f / sqrtf((float) N_CONV + 1.0f), N_CH, il, has_tr, 1, 1e-6f};
-            [enc setComputePipelineState:pipe("ink_ffn_post_conv_add_t1")];
+            [enc setComputePipelineState:pipe_lit("ink_ffn_post_conv_add_t1")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:b_moe offset:0 atIndex:1];
             [enc setBuffer:res offset:l.ffn_post_conv.off atIndex:2];
@@ -1637,6 +2043,24 @@ struct Engine::Impl {
         return std::vector<int>(order, order + K);
     }
     void pregate_report() {
+        if (dec_gap_n > 0 && cpu_prof) {
+            const double dn = (double) dec_gap_n;
+            const double tot = (dec_t_pre + dec_t_enc + dec_t_wait + dec_t_post) * 1e3 / dn;
+            fprintf(stderr, "decode_wall_gap (%llu toks): total %.2f ms = pre %.2f (sync %.2f, emb %.2f; hit %llu/%llu) + enc %.2f + wait %.2f (gpu %.2f, drv_gap %.2f) + post %.2f ms\n",
+                    (unsigned long long) dec_gap_n, tot,
+                    dec_t_pre * 1e3 / dn, dec_t_sync * 1e3 / dn, dec_t_emb * 1e3 / dn,
+                    (unsigned long long) emb_hits, (unsigned long long) (emb_hits + emb_misses),
+                    dec_t_enc * 1e3 / dn,
+                    dec_t_wait * 1e3 / dn, dec_t_gpu * 1e3 / dn, (dec_t_wait - dec_t_gpu) * 1e3 / dn,
+                    dec_t_post * 1e3 / dn);
+        }
+        if (cpu_tok_n > 0 && (cpu_prof || opt.verbose)) {
+            const double nt = (double) cpu_tok_n;
+            fprintf(stderr, "cpu_hybrid (%d threads, %llu toks): %.1f exp/tok | compute %.2f ms/tok, wait_gpu %.2f ms/tok, lm %.2f ms/tok | rescues: %llu RAM + %llu SSD (io %.2f ms/tok)\n",
+                    cpu_threads, (unsigned long long) cpu_tok_n, (double) cpu_exp_n / nt,
+                    cpu_t_compute * 1e3 / nt, cpu_t_wait_gpu * 1e3 / nt, cpu_t_lm * 1e3 / nt,
+                    (unsigned long long) cpu_rescue_ram, (unsigned long long) cpu_rescue_ssd, cpu_t_rescue_io * 1e3 / nt);
+        }
         if (!pg_study) return;
         fprintf(stderr, "pregate K=%d: next-visit misses caught %llu/%llu = %.1f%%; predictions used %.1f%%, uncached %.1f%% (avg %.2f reads/visit)\n", pg_K,
                 (unsigned long long) pg_miss_caught, (unsigned long long) pg_miss, 100.0 * pg_miss_caught / std::max<uint64_t>(1, pg_miss),
@@ -1663,7 +2087,7 @@ struct Engine::Impl {
         const int xm = mode_override >= 0 ? mode_override : xxs_mode;
         struct { int32_t ne00, n_ff; uint64_t nb01, stride; float beta, lambda; } a =
             {N_EMBD, N_FF, ggml_row_size(gr.gu_type, N_EMBD), gr.gu_bytes, situ_beta, situ_lambda};
-        [e setComputePipelineState:pipe(fn)];
+        [e setComputePipelineState:pipe_lit(fn)];
         [e setBytes:&a length:sizeof(a) atIndex:0];
         [e setBuffer:gr.gu_bank offset:0 atIndex:1];
         [e setBuffer:xb offset:0 atIndex:2];
@@ -1695,14 +2119,59 @@ struct Engine::Impl {
             }
         }
     }
+    void route_params(int il, int ip, int & eff_topk, float & eff_tau, float & eff_top_p, int & eff_min_k) const {
+        const bool is_pre  = (ip < CORE_START);
+        const bool is_coda = (ip >= CORE_END);
+        const bool is_p0   = (!is_pre && !is_coda && il < N_PHYS);
+        const bool is_p1   = (il >= N_PHYS && il < N_PHYS + (CORE_END - CORE_START));
+        const bool is_p2   = (il >= N_PHYS + (CORE_END - CORE_START));
+        eff_topk  = topk;
+        eff_tau   = prob_tau;
+        eff_top_p = top_p;
+        eff_min_k = min_k;
+        if (core_tau && (is_pre || is_coda)) { eff_tau = 0.0f; eff_top_p = 0.0f; }
+        if (protect_p0 && is_p0)             { eff_tau = 0.0f; eff_top_p = 0.0f; }
+        if (protect_p2 && is_p2)             { eff_tau = 0.0f; eff_top_p = 0.0f; }
+        if (is_pre  && top_p_pre  >= 0.0f) eff_top_p = top_p_pre;
+        if (is_coda && top_p_coda >= 0.0f) eff_top_p = top_p_coda;
+        if (is_p0) {
+            if (top_p_p0 >= 0.0f) eff_top_p = top_p_p0;
+            if (min_k_p0 > 0)     eff_min_k = min_k_p0;
+            if (topk_p0  > 0)     eff_topk  = topk_p0;
+        } else if (is_p1) {
+            if (top_p_p1 >= 0.0f) eff_top_p = top_p_p1;
+            if (min_k_p1 > 0)     eff_min_k = min_k_p1;
+            if (topk_p1  > 0)     eff_topk  = topk_p1;
+        } else if (is_p2) {
+            if (top_p_p2 >= 0.0f) eff_top_p = top_p_p2;
+            if (min_k_p2 > 0)     eff_min_k = min_k_p2;
+            if (topk_p2  > 0)     eff_topk  = topk_p2;
+        }
+        if (res_top_p && eff_top_p > 0.0f && eff_top_p < 1.0f) eff_top_p = -eff_top_p;
+    }
     void moe_gpu(const Layer & l, int il, int ip) {
         const ExpertSrc & e = l.ex;
         const Group & gr = groups[e.group];
         const size_t off = (size_t) il * N_USED * 4;
+        int eff_topk, eff_min_k; float eff_tau, eff_top_p;
+        route_params(il, ip, eff_topk, eff_tau, eff_top_p, eff_min_k);
+        const float eff_prior = (cache_prior_core >= 0.0f && ip >= CORE_START && ip < CORE_END) ? cache_prior_core : cache_prior;
+        const bool grp_ok = (cpu_group_mask == 0) || ((cpu_group_mask & (1 << e.group)) != 0);
+        const bool can_cpu = !prof && !dump && grp_ok &&
+                             (gr.gu_type == GGML_TYPE_IQ2_XXS || gr.gu_type == GGML_TYPE_IQ2_XS ||
+                              gr.gu_type == GGML_TYPE_IQ2_S   || gr.gu_type == GGML_TYPE_IQ1_S) &&
+                             (gr.dn_type == GGML_TYPE_Q2_0    || gr.dn_type == GGML_TYPE_NVFP4);
+        int eff_cpu_k = 0;
+        const bool ctx_ok = (cpu_experts_max_ctx == 0) || (n_past < cpu_experts_max_ctx);
+        if (can_cpu && eff_topk > 1) {
+            if (cpu_experts > 0 && ctx_ok) eff_cpu_k = std::min(cpu_experts, eff_topk - 1);
+            else if (cpu_rescue_tau > 0.0f) eff_cpu_k = 1;
+        }
+        const int gpu_k = eff_topk - eff_cpu_k;
         {
-            const float eff_tau = (core_tau && (ip < CORE_START || ip >= CORE_END)) ? 0.0f : prob_tau;
-            struct { int32_t ip, topk, n_used; float cache_prior, w_scale, prob_tau; int32_t min_k; } a = {ip, topk, N_USED, cache_prior, w_scale, eff_tau, min_k};
-            [enc setComputePipelineState:pipe("ink_gpu_route")];
+            struct { int32_t ip, topk, n_used; float cache_prior, w_scale, prob_tau; int32_t min_k; float top_p, miss_sub_ratio; int32_t miss_min_res, cpu_k; float rescue_tau; } a =
+                {ip, eff_topk, N_USED, eff_prior, w_scale, eff_tau, eff_min_k, eff_top_p, miss_sub_ratio, miss_min_res, eff_cpu_k, can_cpu ? cpu_rescue_tau : 0.0f};
+            [enc setComputePipelineState:pipe_lit("ink_gpu_route")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:b_router offset:0 atIndex:1];
             [enc setBuffer:b_probs_b offset:0 atIndex:2];
@@ -1717,57 +2186,72 @@ struct Engine::Impl {
             [enc setBuffer:b_miss_log offset:off atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
-        bar();
-        tag("experts");
-        if (fused_moe && gu_situ_kernel(gr.gu_type)) {
-            moe_gu_situ(enc, gr, b_x, topk, off);
+        uint64_t my_seq = 0;
+        if (eff_cpu_k > 0) {
+            my_seq = ++ev_seq;
+            [enc endEncoding];
+            [cb encodeSignalEvent:ev_gpu value:my_seq];
+            enc = use_concurrent ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                 : [cb computeCommandEncoder];
+            cpu_jobs.push_back({il, ip, eff_topk, eff_cpu_k, my_seq, false, 0, 0, 1});
         } else {
-            mv_id(enc, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, 0, gr.gu_bytes, b_x, 1, b_gu_d, topk, off);
             bar();
-            struct { int32_t n_ff, n_rows; float beta, lambda; } a = {N_FF, topk, situ_beta, situ_lambda};
-            [enc setComputePipelineState:pipe("ink_situ")];
-            [enc setBytes:&a length:sizeof(a) atIndex:0];
-            [enc setBuffer:b_gu_d offset:0 atIndex:1];
-            [enc setBuffer:b_rscale offset:off atIndex:2];
-            [enc setBuffer:b_h_d offset:0 atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(N_FF, topk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
-        bar();
-        if (fused_dn > 0 && gr.dn_type == GGML_TYPE_Q2_0) {
-            if (fused_dn == 3) {
-                struct { int32_t ne00, ne01; uint64_t nb01, stride; } a = {N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes};
-                [enc setComputePipelineState:pipe("ink_mv_id_q2_0")];
-                [enc setBytes:&a length:sizeof(a) atIndex:0];
-                [enc setBuffer:gr.dn_bank offset:0 atIndex:1];
-                [enc setBuffer:b_h_d offset:0 atIndex:2];
-                [enc setBuffer:b_ids offset:off atIndex:3];
-                [enc setBuffer:b_y_d offset:0 atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, topk) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
-                bar();
-                struct { int32_t n, k, T; } ar = {N_EMBD, topk, 1};
-                [enc setComputePipelineState:pipe("ink_moe_reduce")];
-                [enc setBytes:&ar length:sizeof(ar) atIndex:0];
-                [enc setBuffer:b_y_d offset:0 atIndex:1];
-                [enc setBuffer:b_wt offset:off atIndex:2];
-                [enc setBuffer:b_rows offset:off atIndex:3];
-                [enc setBuffer:b_moe offset:0 atIndex:4];
-                [enc dispatchThreads:MTLSizeMake(N_EMBD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        tag("experts");
+        bool did_reduce = false;
+        if (gpu_k > 0) {
+            if (fused_moe && gu_situ_kernel(gr.gu_type)) {
+                moe_gu_situ(enc, gr, b_x, gpu_k, off);
             } else {
-                moe_dn_reduce_q2_0(enc, gr, b_moe, topk, off, fused_dn == 2);
+                mv_id(enc, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, 0, gr.gu_bytes, b_x, 1, b_gu_d, gpu_k, off);
+                bar();
+                struct { int32_t n_ff, n_rows; float beta, lambda; } a = {N_FF, gpu_k, situ_beta, situ_lambda};
+                [enc setComputePipelineState:pipe_lit("ink_situ")];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:b_gu_d offset:0 atIndex:1];
+                [enc setBuffer:b_rscale offset:off atIndex:2];
+                [enc setBuffer:b_h_d offset:0 atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(N_FF, gpu_k, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-        } else {
-            mv_id(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, 0, gr.dn_bytes, b_h_d, topk, b_y_d, topk, off);
             bar();
-            struct { int32_t n, k, T; } a = {N_EMBD, topk, 1};
-            [enc setComputePipelineState:pipe("ink_moe_reduce")];
-            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            if (fused_dn > 0 && gr.dn_type == GGML_TYPE_Q2_0) {
+                if (fused_dn == 3 || eff_cpu_k > 0) {
+                    // Parallel NR=8 half4-LUT Q2_0 down into b_y_d[0..gpu_k-1] (CPU writes b_y_d[gpu_k..eff_topk-1] in parallel!)
+                    struct { int32_t ne00, ne01; uint64_t nb01, stride; } a = {N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes};
+                    [enc setComputePipelineState:pipe_lit("ink_mv_id_q2_0")];
+                    [enc setBytes:&a length:sizeof(a) atIndex:0];
+                    [enc setBuffer:gr.dn_bank offset:0 atIndex:1];
+                    [enc setBuffer:b_h_d offset:0 atIndex:2];
+                    [enc setBuffer:b_ids offset:off atIndex:3];
+                    [enc setBuffer:b_y_d offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, gpu_k) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                } else {
+                    moe_dn_reduce_q2_0(enc, gr, b_moe, gpu_k, off, fused_dn == 2);
+                    did_reduce = true;
+                }
+            } else {
+                mv_id(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, 0, gr.dn_bytes, b_h_d, gpu_k, b_y_d, gpu_k, off);
+            }
+        }
+        if (eff_cpu_k > 0) {
+            [enc endEncoding];
+            [cb encodeWaitForEvent:ev_cpu value:my_seq];
+            enc = use_concurrent ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                 : [cb computeCommandEncoder];
+        } else {
+            bar();
+        }
+        if (!did_reduce) {
+            struct { int32_t n, k, T; } ar = {N_EMBD, eff_topk, 1};
+            [enc setComputePipelineState:pipe_lit("ink_moe_reduce")];
+            [enc setBytes:&ar length:sizeof(ar) atIndex:0];
             [enc setBuffer:b_y_d offset:0 atIndex:1];
             [enc setBuffer:b_wt offset:off atIndex:2];
             [enc setBuffer:b_rows offset:off atIndex:3];
             [enc setBuffer:b_moe offset:0 atIndex:4];
             [enc dispatchThreads:MTLSizeMake(N_EMBD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar();
         }
-        bar();
     }
     static const char * gu_situ_batch_kernel(ggml_type t) {
         switch (t) {
@@ -1784,10 +2268,13 @@ struct Engine::Impl {
         const size_t u_off = (size_t) il * 64 * 4;
         const size_t c_off = (size_t) il * 4;
         const size_t t_off = (size_t) il * 8 * N_USED * 4;
+        int eff_topk, eff_min_k; float eff_tau, eff_top_p;
+        route_params(il, ip, eff_topk, eff_tau, eff_top_p, eff_min_k);
+        const float eff_prior = (cache_prior_core >= 0.0f && ip >= CORE_START && ip < CORE_END) ? cache_prior_core : cache_prior;
         {
-            const float eff_tau = (core_tau && (ip < CORE_START || ip >= CORE_END)) ? 0.0f : prob_tau;
-            struct { int32_t ip, topk, n_used, T; float cache_prior, w_scale, prob_tau; int32_t min_k; } a = {ip, topk, N_USED, T, cache_prior, w_scale, eff_tau, min_k};
-            [enc setComputePipelineState:pipe("ink_gpu_route_batch")];
+            struct { int32_t ip, topk, n_used, T; float cache_prior, w_scale, prob_tau; int32_t min_k; float top_p, miss_sub_ratio; int32_t miss_min_res; } a =
+                {ip, eff_topk, N_USED, T, eff_prior, w_scale, eff_tau, eff_min_k, eff_top_p, miss_sub_ratio, miss_min_res};
+            [enc setComputePipelineState:pipe_lit("ink_gpu_route_batch")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:b_router offset:0 atIndex:1];
             [enc setBuffer:b_probs_b offset:0 atIndex:2];
@@ -1806,11 +2293,11 @@ struct Engine::Impl {
         }
         bar();
         tag("experts");
-        const int max_u = std::min(64, T * topk);
+        const int max_u = std::min(64, T * eff_topk);
         {
             struct { int32_t ne00, n_ff, T; uint64_t nb01, stride; float beta, lambda; } a =
                 {N_EMBD, N_FF, T, ggml_row_size(gr.gu_type, N_EMBD), gr.gu_bytes, situ_beta, situ_lambda};
-            [enc setComputePipelineState:pipe(gu_situ_batch_kernel(gr.gu_type))];
+            [enc setComputePipelineState:pipe_lit(gu_situ_batch_kernel(gr.gu_type))];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:gr.gu_bank offset:0 atIndex:1];
             [enc setBuffer:b_x offset:0 atIndex:2];
@@ -1834,7 +2321,7 @@ struct Engine::Impl {
             struct { int32_t ne00, ne01, T; uint64_t nb01, stride; } a =
                 {N_FF, N_EMBD, T, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes};
             const bool is_q2 = gr.dn_type == GGML_TYPE_Q2_0;
-            [enc setComputePipelineState:pipe(is_q2 ? "ink_moe_dn_batch_q2_0" : "ink_moe_dn_batch_nvfp4")];
+            [enc setComputePipelineState:pipe_lit(is_q2 ? "ink_moe_dn_batch_q2_0" : "ink_moe_dn_batch_nvfp4")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:gr.dn_bank offset:0 atIndex:1];
             [enc setBuffer:b_h_d offset:0 atIndex:2];
@@ -1847,8 +2334,8 @@ struct Engine::Impl {
         }
         bar();
         {
-            struct { int32_t n, k, n_used, T; } a = {N_EMBD, topk, N_USED, T};
-            [enc setComputePipelineState:pipe("ink_moe_reduce_batch")];
+            struct { int32_t n, k, n_used, T; } a = {N_EMBD, eff_topk, N_USED, T};
+            [enc setComputePipelineState:pipe_lit("ink_moe_reduce_batch")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:b_y_d offset:0 atIndex:1];
             [enc setBuffer:b_tok_wt offset:t_off atIndex:2];
@@ -1916,13 +2403,30 @@ struct Engine::Impl {
             }
             std::partial_sort(order, order + N_USED, order + N_EXPERT, [&](int a, int b) { return sel[a] > sel[b]; });
             int tk = (T > 1 && prefill_topk > 0) ? prefill_topk : topk;
-            if (T > 1 && prob_tau > 0.0f && prefill_topk == 0) {
-                float psum = 0;
-                for (int k = 0; k < topk; ++k) psum += prob[order[k]];
-                const float thresh = prob_tau * psum;
-                int kept = 0;
-                for (int k = 0; k < topk; ++k) if (k < min_k || prob[order[k]] >= thresh) order[kept++] = order[k];
-                tk = kept;
+            if (T > 1 && prefill_topk == 0) {
+                int eff_topk, eff_min_k; float eff_tau, eff_tp;
+                route_params(il, ip, eff_topk, eff_tau, eff_tp, eff_min_k);
+                const float tp_val = fabsf(eff_tp);
+                if (tp_val > 0.0f && tp_val < 1.0f) {
+                    std::sort(order, order + eff_topk, [&](int a, int b) { return prob[a] > prob[b]; });
+                    float psum = 0;
+                    for (int k = 0; k < eff_topk; ++k) psum += prob[order[k]];
+                    const float goal = tp_val * psum;
+                    float cum = 0; int kept = 0;
+                    const int mk = std::min(eff_min_k, eff_topk);
+                    for (int k = 0; k < eff_topk; ++k) {
+                        cum += prob[order[k]]; kept = k + 1;
+                        if (kept >= mk && cum >= goal) break;
+                    }
+                    tk = kept;
+                } else if (eff_tau > 0.0f) {
+                    float psum = 0;
+                    for (int k = 0; k < eff_topk; ++k) psum += prob[order[k]];
+                    const float thresh = eff_tau * psum;
+                    int kept = 0;
+                    for (int k = 0; k < eff_topk; ++k) if (k < eff_min_k || prob[order[k]] >= thresh) order[kept++] = order[k];
+                    tk = kept;
+                }
             }
             float ws = 0;
             for (int k = 0; k < tk; ++k) ws += prob[order[k]];
@@ -1930,6 +2434,21 @@ struct Engine::Impl {
                 top[t * N_USED + k] = k < tk ? order[k] : -1;
                 wts[t * N_USED + k] = k < tk ? prob[order[k]] / (ws + 1e-20f) * w_scale * e.dn_scale[order[k]] : 0.0f;
             }
+        }
+        // Seed Markov next-token transition table during prefill when INK_COACT_PF > 0 (zero GPU cost, <0.05 ms CPU)
+        if (coact_pf > 0 && T > 1) {
+            if (trans_tbl.empty()) trans_tbl.assign((size_t) N_PHYS * N_EXPERT * N_EXPERT, 0);
+            uint8_t * tbase = trans_tbl.data() + (size_t) ip * N_EXPERT * N_EXPERT;
+            for (int t = 1; t < T; ++t) {
+                const int p0 = top[(t - 1) * N_USED];
+                if (p0 < 0) continue;
+                uint8_t * row = tbase + (size_t) p0 * N_EXPERT;
+                for (int k = 0; k < N_USED; ++k) {
+                    const int ex = top[t * N_USED + k];
+                    if (ex >= 0 && row[ex] < 255) row[ex]++;
+                }
+            }
+            if (top[(T - 1) * N_USED] >= 0) prev_top0[ip] = top[(T - 1) * N_USED];
         }
         if (dump) {
             std::vector<float> tk(top.begin(), top.end());
@@ -1987,7 +2506,7 @@ struct Engine::Impl {
             if (fused_dn > 0 && gr.dn_type == GGML_TYPE_Q2_0) {
                 if (fused_dn == 3) {
                     struct { int32_t ne00, ne01; uint64_t nb01, stride; } a = {N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes};
-                    [enc setComputePipelineState:pipe("ink_mv_id_q2_0")];
+                    [enc setComputePipelineState:pipe_lit("ink_mv_id_q2_0")];
                     [enc setBytes:&a length:sizeof(a) atIndex:0];
                     [enc setBuffer:gr.dn_bank offset:0 atIndex:1];
                     [enc setBuffer:b_h_d offset:0 atIndex:2];
@@ -2026,7 +2545,7 @@ struct Engine::Impl {
             begin();
             {   // gather the expert inputs: xg[r] = x[src[r]]
                 struct { int32_t n, n_rows; } a = {N_EMBD, r};
-                [enc setComputePipelineState:pipe("ink_gather")];
+                [enc setComputePipelineState:pipe_lit("ink_gather")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_x offset:0 atIndex:1]; [enc setBuffer:b_src offset:0 atIndex:2]; [enc setBuffer:b_xg offset:0 atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(N_EMBD, r, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -2069,7 +2588,7 @@ struct Engine::Impl {
         }
         if (!did_reduce) {   // b_moe[t] = sum_k wt[t,k] * y[rows[t,k]]
             struct { int32_t n, k, T; } a = {N_EMBD, reduce_k, T};
-            [enc setComputePipelineState:pipe("ink_moe_reduce")];
+            [enc setComputePipelineState:pipe_lit("ink_moe_reduce")];
             [enc setBytes:&a length:sizeof(a) atIndex:0];
             [enc setBuffer:(T == 1 ? b_y_d : b_y) offset:0 atIndex:1]; [enc setBuffer:b_wt offset:0 atIndex:2];
             [enc setBuffer:b_rows offset:0 atIndex:3]; [enc setBuffer:b_moe offset:0 atIndex:4];
@@ -2079,7 +2598,7 @@ struct Engine::Impl {
     }
     void situ(int n_rows, int r0, bool decode = false) {
         struct { int32_t n_ff, n_rows; float beta, lambda; } a = {N_FF, n_rows, situ_beta, situ_lambda};
-        [enc setComputePipelineState:pipe("ink_situ")];
+        [enc setComputePipelineState:pipe_lit("ink_situ")];
         [enc setBytes:&a length:sizeof(a) atIndex:0];
         [enc setBuffer:(decode ? b_gu_d : b_gu) offset:(size_t) r0 * 2 * N_FF * 4 atIndex:1];
         [enc setBuffer:b_rscale offset:(size_t) r0 * 4 atIndex:2];
@@ -2091,37 +2610,67 @@ struct Engine::Impl {
     const float * ubatch(const int32_t * tokens, int T, bool want_logits, bool all_logits = false) {
         const double t0 = now_s();
         arena_n = 1;                                      // row 0 is the temporary
+        cpu_jobs.clear();
         gpu_route_active = ((T == 1 && gpu_route && !dump && n_past >= 8) || (verify_mode && T <= 8));
         if (gpu_route_active) sync_slot_table();
+        const double t_sync_end = now_s();
         if (verify_mode && !b_hist_trace) b_hist_trace = buf(8 * hist.length);
-        {   // embedding rows from disk (4096-row RAM cache + direct pread for decode/verify to avoid IOPool contention)
+        {   // embedding rows: O(1) hot-vocab preload + 8192-row RAM cache + OS-cached fd_emb (kills 3-4ms SSD stall!)
+            const int n_pre = emb_row > 0 ? (int)(emb_preload.size() / emb_row) : 0;
             if (T <= 8 && gpu_route_active) {
                 for (int t = 0; t < T; ++t) {
                     const int32_t tok = tokens[t];
                     uint8_t * dst = (uint8_t *) b_emb.contents + (size_t) t * emb_row;
-                    auto it = emb_cache.find(tok);
-                    if (it != emb_cache.end()) {
-                        memcpy(dst, it->second.data(), emb_row);
+                    if (tok >= 0 && tok < n_pre) {
+                        memcpy(dst, emb_preload.data() + (size_t) tok * emb_row, emb_row);
+                        emb_hits++;
                     } else {
-                        if (pread(fd, dst, emb_row, (off_t)(emb_off + (uint64_t) tok * emb_row)) != (ssize_t) emb_row) {
-                            fprintf(stderr, "ink: emb read failed\n"); abort();
+                        auto it = emb_cache.find(tok);
+                        if (it != emb_cache.end()) {
+                            memcpy(dst, it->second.data(), emb_row);
+                            emb_hits++;
+                        } else {
+                            if (pread(fd_emb, dst, emb_row, (off_t)(emb_off + (uint64_t) tok * emb_row)) != (ssize_t) emb_row) {
+                                fprintf(stderr, "ink: emb read failed\n"); abort();
+                            }
+                            emb_misses++;
+                            if (emb_cache.size() >= 8192) emb_cache.clear();
+                            auto & v = emb_cache[tok];
+                            v.resize(emb_row);
+                            memcpy(v.data(), dst, emb_row);
                         }
-                        if (emb_cache.size() >= 4096) emb_cache.clear();
-                        auto & v = emb_cache[tok];
-                        v.resize(emb_row);
-                        memcpy(v.data(), dst, emb_row);
                     }
                 }
             } else {
                 std::vector<IOPool::Job> jobs;
-                for (int t = 0; t < T; ++t) jobs.push_back({fd, emb_off + (uint64_t) tokens[t] * emb_row, emb_row, (uint8_t *) b_emb.contents + t * emb_row});
-                io.run_all(jobs);
+                for (int t = 0; t < T; ++t) {
+                    const int32_t tok = tokens[t];
+                    uint8_t * dst = (uint8_t *) b_emb.contents + (size_t) t * emb_row;
+                    if (tok >= 0 && tok < n_pre) {
+                        memcpy(dst, emb_preload.data() + (size_t) tok * emb_row, emb_row);
+                    } else {
+                        auto it = emb_cache.find(tok);
+                        if (it != emb_cache.end()) memcpy(dst, it->second.data(), emb_row);
+                        else jobs.push_back({fd_emb, emb_off + (uint64_t) tok * emb_row, emb_row, dst});
+                    }
+                }
+                if (!jobs.empty()) io.run_all(jobs);
+                // Warm emb_cache with prompt tokens read during prefill so decode hits them at 0.00 ms!
+                for (int t = 0; t < T; ++t) {
+                    const int32_t tok = tokens[t];
+                    if (tok >= n_pre && emb_cache.size() < 8192 && !emb_cache.count(tok)) {
+                        auto & v = emb_cache[tok];
+                        v.resize(emb_row);
+                        memcpy(v.data(), (uint8_t *) b_emb.contents + (size_t) t * emb_row, emb_row);
+                    }
+                }
             }
         }
+        const double t_pre_end = now_s();
         begin();
         {
             int32_t n = N_EMBD;
-            [enc setComputePipelineState:pipe("ink_embed_iq4xs")];
+            [enc setComputePipelineState:pipe_lit("ink_embed_iq4xs")];
             [enc setBuffer:b_emb offset:0 atIndex:0];
             [enc setBytes:&n length:4 atIndex:1];
             [enc setBuffer:b_cur offset:0 atIndex:2];
@@ -2163,7 +2712,17 @@ struct Engine::Impl {
             if (want_logits) {
                 tag("lm_head");
                 if (all_logits && T > 1) {
-                    if (T <= 8 && output.type == GGML_TYPE_Q3_K) {
+                    if (T <= 8 && !prof && !dump && cpu_lm_pct > 0 && output.type == GGML_TYPE_Q3_K) {
+                        const int n_cpu = (n_vocab * cpu_lm_pct / 100) & ~31;
+                        const int n_gpu = (n_vocab - n_cpu) & ~31;
+                        const uint64_t seq = ++ev_seq;
+                        [enc endEncoding];
+                        [cb encodeSignalEvent:ev_gpu value:seq];
+                        enc = use_concurrent ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                             : [cb computeCommandEncoder];
+                        cpu_jobs.push_back({-1, -1, 0, 0, seq, true, n_gpu, n_vocab, T});
+                        mv_batch_ggml(enc, output.type, output.ne[0], n_gpu, res, output.off, b_x, 0, T, b_logits, 0, softcap, n_vocab_pad);
+                    } else if (T <= 8 && output.type == GGML_TYPE_Q3_K) {
                         mv_batch_ggml(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_x, 0, T, b_logits, 0, softcap);
                     } else {
                         if (T <= 8) mv_batch_ggml(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_x, 0, T, b_logits, 0);
@@ -2171,10 +2730,22 @@ struct Engine::Impl {
                         bar();
                         ew(enc, "ink_softcap", {T * n_vocab_pad, softcap, 0, 0, 0}, {b_logits});
                     }
+                } else if (T == 1 && !prof && !dump && cpu_lm_pct > 0 && output.type == GGML_TYPE_Q3_K) {
+                    const int n_cpu = (n_vocab * cpu_lm_pct / 100) & ~31;
+                    const int n_gpu = (n_vocab - n_cpu) & ~31;
+                    const uint64_t seq = ++ev_seq;
+                    [enc endEncoding];
+                    [cb encodeSignalEvent:ev_gpu value:seq];
+                    enc = use_concurrent ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                         : [cb computeCommandEncoder];
+                    cpu_jobs.push_back({-1, -1, 0, 0, seq, true, n_gpu, n_vocab, 1});
+                    mv(enc, output.type, output.ne[0], n_gpu, res, output.off, b_x, 0, b_logits, 0);
+                    bar();
+                    ew(enc, "ink_softcap", {n_gpu, softcap, 0, 0, 0}, {b_logits});
                 } else if (output.type == GGML_TYPE_Q3_K && fused_lm_q3) {
                     struct { int32_t ne00, ne01; uint64_t nb01; float softcap; } a =
                         {(int32_t) output.ne[0], n_vocab, ggml_row_size(output.type, output.ne[0]), softcap};
-                    [enc setComputePipelineState:pipe("ink_mv_q3_K_softcap")];
+                    [enc setComputePipelineState:pipe_lit("ink_mv_q3_K_softcap")];
                     [enc setBytes:&a length:sizeof(a) atIndex:0];
                     [enc setBuffer:res offset:output.off atIndex:1];
                     [enc setBuffer:b_x offset:(size_t)(T - 1) * N_EMBD * 4 atIndex:2];
@@ -2187,8 +2758,14 @@ struct Engine::Impl {
                 }
             }
         }
+        const double t_enc_end = now_s();
+        const double gpu0 = st.t_gpu;
         end_wait();
+        const double t_wait_end = now_s();
+        const bool was_dec1 = (T == 1 && gpu_route_active);
         if (gpu_route_active) {
+            decode_step++;
+            cache_decay();
             const int32_t * hl = (const int32_t *) b_hit_log.contents;
             const int32_t * ml = (const int32_t *) b_miss_log.contents;
             cur_pins.clear(); cur_group = -1;
@@ -2203,27 +2780,110 @@ struct Engine::Impl {
                         if (ex < 0) break;
                         st.hits++;
                         auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + ex);
-                        if (it != gr.slot_of.end()) gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[it->second]);
+                        if (it != gr.slot_of.end()) cache_touch(gr, it->second, ip);
                     }
                 }
             }
-            for (int il = 0; il < N_SLOT; ++il) {
-                const int ip = il < N_PHYS ? il : CORE_START + (il - N_PHYS) % (CORE_END - CORE_START);
-                Group & gr = groups[L[ip].ex.group];
-                for (int t = 0; t < T; ++t) {
-                    const int base = il * stride_log + t * N_USED;
-                    for (int k = 0; k < N_USED; ++k) {
-                        const int ex = ml[base + k];
-                        if (ex < 0) break;
-                        st.misses++; st.deferred++;
-                        const int64_t key = (int64_t) ip * N_EXPERT + ex;
-                        if (!gr.slot_of.count(key) && io.queued() < defer_queue_max) {
-                            prefetch(ip, &ex, 1);
+            if (pf_prio) {
+                struct MissCand { int prio, ip, ex; };
+                std::vector<MissCand> cands;
+                cands.reserve(64);
+                for (int il = 0; il < N_SLOT; ++il) {
+                    const int ip = il < N_PHYS ? il : CORE_START + (il - N_PHYS) % (CORE_END - CORE_START);
+                    const bool is_core = (ip >= CORE_START && ip < CORE_END);
+                    for (int t = 0; t < T; ++t) {
+                        const int base = il * stride_log + t * N_USED;
+                        for (int k = 0; k < N_USED; ++k) {
+                            const int ex = ml[base + k];
+                            if (ex < 0) break;
+                            st.misses++; st.deferred++;
+                            cands.push_back({(is_core ? 100 : 0) + (N_USED - k), ip, ex});
+                        }
+                    }
+                }
+                std::sort(cands.begin(), cands.end(), [](const MissCand & a, const MissCand & b) { return a.prio > b.prio; });
+                for (const auto & mc : cands) {
+                    Group & gr = groups[L[mc.ip].ex.group];
+                    const int64_t key = (int64_t) mc.ip * N_EXPERT + mc.ex;
+                    if (!gr.slot_of.count(key) && io.queued() < defer_queue_max) {
+                        prefetch(mc.ip, &mc.ex, 1);
+                    }
+                }
+            } else {
+                for (int il = 0; il < N_SLOT; ++il) {
+                    const int ip = il < N_PHYS ? il : CORE_START + (il - N_PHYS) % (CORE_END - CORE_START);
+                    Group & gr = groups[L[ip].ex.group];
+                    for (int t = 0; t < T; ++t) {
+                        const int base = il * stride_log + t * N_USED;
+                        for (int k = 0; k < N_USED; ++k) {
+                            const int ex = ml[base + k];
+                            if (ex < 0) break;
+                            st.misses++; st.deferred++;
+                            const int64_t key = (int64_t) ip * N_EXPERT + ex;
+                            if (!gr.slot_of.count(key) && io.queued() < defer_queue_max) {
+                                prefetch(ip, &ex, 1);
+                            }
                         }
                     }
                 }
             }
+            // Optional Markov transition predictive prefetch when SSD queue has idle slack
+            if (coact_pf > 0) {
+                if (trans_tbl.empty()) trans_tbl.assign((size_t) N_PHYS * N_EXPERT * N_EXPERT, 0);
+                int cur_top0[N_PHYS];
+                for (int ip = 0; ip < N_PHYS; ++ip) cur_top0[ip] = -1;
+                for (int il = 0; il < N_SLOT; ++il) {
+                    const int ip = il < N_PHYS ? il : CORE_START + (il - N_PHYS) % (CORE_END - CORE_START);
+                    const int base = il * stride_log + (T - 1) * N_USED;
+                    const int t0 = hl[base] >= 0 ? hl[base] : ml[base];
+                    if (t0 >= 0) cur_top0[ip] = t0;
+                    if (prev_top0[ip] >= 0) {
+                        uint8_t * row = trans_tbl.data() + ((size_t) ip * N_EXPERT + prev_top0[ip]) * N_EXPERT;
+                        for (int k = 0; k < N_USED; ++k) {
+                            if (hl[base + k] >= 0 && row[hl[base + k]] < 255) row[hl[base + k]]++;
+                            if (ml[base + k] >= 0 && row[ml[base + k]] < 255) row[ml[base + k]]++;
+                        }
+                    }
+                }
+                if (io.queued() < 8) {
+                    struct PredCand { int score, ip, ex; };
+                    std::vector<PredCand> pc;
+                    pc.reserve(32);
+                    for (int ip = CORE_START; ip < CORE_END; ++ip) {
+                        const int t0 = cur_top0[ip];
+                        if (t0 < 0) continue;
+                        const Group & gr = groups[L[ip].ex.group];
+                        const uint8_t * row = trans_tbl.data() + ((size_t) ip * N_EXPERT + t0) * N_EXPERT;
+                        int best_ex = -1, best_sc = 1; // require count >= 2
+                        for (int ex = 0; ex < N_EXPERT; ++ex) {
+                            if ((int) row[ex] > best_sc && !gr.slot_of.count((int64_t) ip * N_EXPERT + ex)) {
+                                best_sc = row[ex]; best_ex = ex;
+                            }
+                        }
+                        if (best_ex >= 0) pc.push_back({best_sc, ip, best_ex});
+                    }
+                    std::sort(pc.begin(), pc.end(), [](const PredCand & a, const PredCand & b) { return a.score > b.score; });
+                    int issued = 0;
+                    for (const auto & p : pc) {
+                        if (issued >= coact_pf || io.queued() >= 10) break;
+                        prefetch(p.ip, &p.ex, 1);
+                        issued++;
+                    }
+                }
+                for (int ip = 0; ip < N_PHYS; ++ip) if (cur_top0[ip] >= 0) prev_top0[ip] = cur_top0[ip];
+            }
             gpu_route_active = false;
+        }
+        if (was_dec1) {
+            const double t_post_end = now_s();
+            dec_gap_n++;
+            dec_t_pre  += (t_pre_end - t0);
+            dec_t_sync += (t_sync_end - t0);
+            dec_t_emb  += (t_pre_end - t_sync_end);
+            dec_t_enc  += (t_enc_end - t_pre_end);
+            dec_t_wait += (t_wait_end - t_enc_end);
+            dec_t_gpu  += (st.t_gpu - gpu0);
+            dec_t_post += (t_post_end - t_wait_end);
         }
         if (prof) prof_report();
         if (dump) { dumpbuf("result_norm", b_x, (size_t) T * N_EMBD); if (want_logits) dumpbuf("result_output", b_logits, n_vocab); }
@@ -2293,14 +2953,14 @@ struct Engine::Impl {
         const int R = 40;
         for (auto & c : cases) {
             // reference output: default parameters, default library
-            lib = lib0; pso = saved_pso; tune.clear();
+            lib = lib0; clear_pso_caches(); pso = saved_pso; tune.clear();
             std::vector<float> ref;
             const double t_def = time_kernel(c.t, c.ne00, c.ne01, c.expert, c.w, c.woff, c.stride, R, ref);
             const MV d = mv_params_default(c.t, c.ne00);
             double bt = t_def; int bn = d.nr0, bs = d.nsg;
             for (int v : {1, 2, 4, 8}) for (int g : nsg_ok(c.t)) {
                 if (c.ne00 < g * v * 32 / 32) continue;
-                lib = libs[v]; pso.clear(); tune.clear(); tune[c.t] = {v, g};
+                lib = libs[v]; clear_pso_caches(); tune.clear(); tune[c.t] = {v, g};
                 std::vector<float> o;
                 const double tt = time_kernel(c.t, c.ne00, c.ne01, c.expert, c.w, c.woff, c.stride, R, o);
                 double num = 0, den = 0;
@@ -2326,7 +2986,7 @@ struct Engine::Impl {
             }
         }
         fclose(f);
-        lib = lib0; pso = saved_pso; tune.clear();
+        lib = lib0; clear_pso_caches(); pso = saved_pso; tune.clear();
         return 0;
     }
 
@@ -2554,6 +3214,162 @@ struct Engine::Impl {
                 fprintf(stderr, "batch moe %-8s+%-6s (1/2/3-tok): rel_h %.2e rel_y %.2e %s\n",
                         ggml_type_name(gr.gu_type), ggml_type_name(gr.dn_type), worst_h, worst_y, bad ? "FAIL" : "OK");
             }
+            // 1b. CPU ARM NEON FP16 + SDOT expert correctness + standalone speed + MTLSharedEvent CPU+GPU overlap microbench
+            {
+                ensure_cpu_pool();
+                for (int i = 0; i < N_EMBD; ++i) x[i] = sinf(i * 0.37f) * 0.5f;
+                for (int k = 0; k < N_USED; ++k) { ids[k] = sl[k]; wt[k] = 0.1f + 0.02f * k; rows[k] = k; rsc[k] = L[il].ex.gu_scale[k]; }
+                // GPU reference full expert 0..7 output in b_y_d
+                {
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                    mv_id(e, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, 0, gr.gu_bytes, b_x, 1, b_gu_d, N_USED);
+                    struct { int32_t n_ff, n_rows; float beta, lambda; } a = {N_FF, N_USED, situ_beta, situ_lambda};
+                    [e setComputePipelineState:pipe_lit("ink_situ")];
+                    [e setBytes:&a length:sizeof(a) atIndex:0];
+                    [e setBuffer:b_gu_d offset:0 atIndex:1]; [e setBuffer:b_rscale offset:0 atIndex:2]; [e setBuffer:b_h_d offset:0 atIndex:3];
+                    [e dispatchThreads:MTLSizeMake(N_FF, N_USED, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    mv_id(e, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, 0, gr.dn_bytes, b_h_d, N_USED, b_y_d, N_USED);
+                    [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                }
+                std::vector<float> ref_y((const float *) b_y_d.contents, (const float *) b_y_d.contents + N_EMBD);
+                std::vector<float> got_y(N_EMBD, 0.0f);
+                const size_t gu_nb01 = ggml_row_size(gr.gu_type, N_EMBD);
+                const size_t dn_nb01 = ggml_row_size(gr.dn_type, N_FF);
+                cpu_pool.begin_active();
+                cpu_px.pack((const float *) b_x.contents, N_EMBD);
+                cpu_pool.run_expert(
+                    gr.gu_type, (const uint8_t *) gr.gu_bank.contents + (size_t) sl[0] * gr.gu_bytes, gu_nb01,
+                    gr.dn_type, (const uint8_t *) gr.dn_bank.contents + (size_t) sl[0] * gr.dn_bytes, dn_nb01,
+                    N_EMBD, N_FF, rsc[0], situ_beta, situ_lambda, cpu_px, got_y.data(), false);
+                double num = 0, den = 0;
+                for (int i = 0; i < N_EMBD; ++i) { double d = got_y[i] - ref_y[i]; num += d * d; den += (double) ref_y[i] * ref_y[i]; }
+                const double rel = sqrt(num / std::max(den, 1e-30));
+                const bool bad = rel > 2e-3;
+                fails += bad;
+
+                const double tc0 = now_s();
+                for (int r = 0; r < R; ++r) {
+                    cpu_px.pack((const float *) b_x.contents, N_EMBD);
+                    cpu_pool.run_expert(
+                        gr.gu_type, (const uint8_t *) gr.gu_bank.contents + (size_t) sl[r % N_USED] * gr.gu_bytes, gu_nb01,
+                        gr.dn_type, (const uint8_t *) gr.dn_bank.contents + (size_t) sl[r % N_USED] * gr.dn_bytes, dn_nb01,
+                        N_EMBD, N_FF, rsc[r % N_USED], situ_beta, situ_lambda, cpu_px, got_y.data(), false);
+                }
+                const double t_cpu1 = (now_s() - tc0) / R;
+                if (gr.gu_type != GGML_TYPE_IQ1_S) cpu_px.pack_q8((const float *) b_x.contents, N_EMBD);
+                else                               cpu_px.pack   ((const float *) b_x.contents, N_EMBD);
+                cpu_pool.run_expert(
+                    gr.gu_type, (const uint8_t *) gr.gu_bank.contents + (size_t) sl[0] * gr.gu_bytes, gu_nb01,
+                    gr.dn_type, (const uint8_t *) gr.dn_bank.contents + (size_t) sl[0] * gr.dn_bytes, dn_nb01,
+                    N_EMBD, N_FF, rsc[0], situ_beta, situ_lambda, cpu_px, got_y.data(), true);
+                double snum = 0;
+                for (int i = 0; i < N_EMBD; ++i) { double d = got_y[i] - ref_y[i]; snum += d * d; }
+                const double rel_sd = sqrt(snum / std::max(den, 1e-30));
+                const bool bad_sd = rel_sd > 1.5e-2;
+                fails += bad_sd;
+                const double tsd0 = now_s();
+                for (int r = 0; r < R; ++r) {
+                    if (gr.gu_type != GGML_TYPE_IQ1_S) cpu_px.pack_q8((const float *) b_x.contents, N_EMBD);
+                    else                               cpu_px.pack   ((const float *) b_x.contents, N_EMBD);
+                    cpu_pool.run_expert(
+                        gr.gu_type, (const uint8_t *) gr.gu_bank.contents + (size_t) sl[r % N_USED] * gr.gu_bytes, gu_nb01,
+                        gr.dn_type, (const uint8_t *) gr.dn_bank.contents + (size_t) sl[r % N_USED] * gr.dn_bytes, dn_nb01,
+                        N_EMBD, N_FF, rsc[r % N_USED], situ_beta, situ_lambda, cpu_px, got_y.data(), true);
+                }
+                const double t_cpu1_sd = (now_s() - tsd0) / R;
+                cpu_pool.end_active();
+
+                // Single-CB MTLSharedEvent CPU+GPU overlap timing for c = 0, 1, 2, 3 (using integrated b_gu_d/b_h_d/b_y_d + ink_mv_id_q2_0)
+                double t_ov[4] = {};
+                for (int c_exp = 0; c_exp <= 3; ++c_exp) {
+                    const int g_exp = N_USED - c_exp;
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    std::vector<uint64_t> seqs;
+                    for (int r = 0; r < R; ++r) {
+                        uint64_t sq = 0;
+                        if (c_exp > 0) {
+                            sq = ++ev_seq;
+                            [e endEncoding];
+                            [c encodeSignalEvent:ev_gpu value:sq];
+                            e = [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                            seqs.push_back(sq);
+                        }
+                        if (fused_moe && gu_situ_kernel(gr.gu_type)) {
+                            moe_gu_situ(e, gr, b_x, g_exp, 0);
+                        } else {
+                            mv_id(e, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, 0, gr.gu_bytes, b_x, 1, b_gu_d, g_exp, 0);
+                            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            struct { int32_t n_ff, n_rows; float beta, lambda; } as = {N_FF, g_exp, situ_beta, situ_lambda};
+                            [e setComputePipelineState:pipe_lit("ink_situ")];
+                            [e setBytes:&as length:sizeof(as) atIndex:0];
+                            [e setBuffer:b_gu_d offset:0 atIndex:1]; [e setBuffer:b_rscale offset:0 atIndex:2]; [e setBuffer:b_h_d offset:0 atIndex:3];
+                            [e dispatchThreads:MTLSizeMake(N_FF, g_exp, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        if (fused_dn == 3 && gr.dn_type == GGML_TYPE_Q2_0) {
+                            struct { int32_t ne00, ne01; uint64_t nb01, stride; } adn = {N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes};
+                            [e setComputePipelineState:pipe_lit("ink_mv_id_q2_0")];
+                            [e setBytes:&adn length:sizeof(adn) atIndex:0];
+                            [e setBuffer:gr.dn_bank offset:0 atIndex:1]; [e setBuffer:b_h_d offset:0 atIndex:2];
+                            [e setBuffer:b_ids offset:0 atIndex:3]; [e setBuffer:b_y_d offset:0 atIndex:4];
+                            [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, g_exp) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                        } else {
+                            mv_id(e, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, 0, gr.dn_bytes, b_h_d, g_exp, b_y_d, g_exp, 0);
+                        }
+                        if (c_exp > 0) {
+                            [e endEncoding];
+                            [c encodeWaitForEvent:ev_cpu value:sq];
+                            e = [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                        } else {
+                            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        }
+                        struct { int32_t n, k, T; } ar = {N_EMBD, N_USED, 1};
+                        [e setComputePipelineState:pipe_lit("ink_moe_reduce")];
+                        [e setBytes:&ar length:sizeof(ar) atIndex:0];
+                        [e setBuffer:b_y_d offset:0 atIndex:1]; [e setBuffer:b_wt offset:0 atIndex:2];
+                        [e setBuffer:b_rows offset:0 atIndex:3]; [e setBuffer:b_moe offset:0 atIndex:4];
+                        [e dispatchThreads:MTLSizeMake(N_EMBD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    }
+                    [e endEncoding];
+                    if (c_exp > 0) cpu_pool.begin_active();
+                    const double tw0 = now_s();
+                    [c commit];
+                    for (uint64_t sq : seqs) {
+                        while (ev_gpu.signaledValue < sq) {
+                            const MTLCommandBufferStatus s = c.status;
+                            if (s == MTLCommandBufferStatusError || s == MTLCommandBufferStatusCompleted) break;
+#if defined(__aarch64__)
+                            __asm__ __volatile__("yield" ::: "memory");
+#endif
+                        }
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        if (cpu_moe_sdot && gr.gu_type != GGML_TYPE_IQ1_S) cpu_px.pack_q8((const float *) b_x.contents, N_EMBD);
+                        else                                               cpu_px.pack   ((const float *) b_x.contents, N_EMBD);
+                        for (int k = g_exp; k < N_USED; ++k) {
+                            cpu_pool.run_expert(
+                                gr.gu_type, (const uint8_t *) gr.gu_bank.contents + (size_t) sl[k] * gr.gu_bytes, gu_nb01,
+                                gr.dn_type, (const uint8_t *) gr.dn_bank.contents + (size_t) sl[k] * gr.dn_bytes, dn_nb01,
+                                N_EMBD, N_FF, rsc[k], situ_beta, situ_lambda, cpu_px, (float *) b_y_d.contents + (size_t) k * N_EMBD, cpu_moe_sdot);
+                        }
+                        std::atomic_thread_fence(std::memory_order_release);
+                        ev_cpu.signaledValue = sq;
+                    }
+                    if (c_exp > 0) cpu_pool.end_active();
+                    [c waitUntilCompleted];
+                    t_ov[c_exp] = (now_s() - tw0) / R;
+                }
+                fprintf(stderr, "cpu_hybrid grp%zu %-7s+%-5s: fp16 %.2e %s %5.1f us | sdot %.2e %s %5.1f us | 8G %5.1f | G7+C1 %5.1f (%.2fx) | G6+C2 %5.1f (%.2fx) | G5+C3 %5.1f (%.2fx)\n",
+                        gi, ggml_type_name(gr.gu_type), ggml_type_name(gr.dn_type),
+                        rel, bad ? "FAIL" : "OK", t_cpu1 * 1e6,
+                        rel_sd, bad_sd ? "FAIL" : "OK", t_cpu1_sd * 1e6,
+                        t_ov[0] * 1e6,
+                        t_ov[1] * 1e6, t_ov[0] / t_ov[1],
+                        t_ov[2] * 1e6, t_ov[0] / t_ov[2],
+                        t_ov[3] * 1e6, t_ov[0] / t_ov[3]);
+            }
         }
         // 2. LM head Q3_K + softcap microbench (T=1, T=2, T=4 when INK_LM_Q3=1)
         if (output.type == GGML_TYPE_Q3_K) {
@@ -2780,6 +3596,110 @@ struct Engine::Impl {
             if (L[0].wq.type == GGML_TYPE_Q4_K) { check_batch("wq Q4_K", L[0].wq, 2); check_batch("wq Q4_K", L[0].wq, 4); }
             if (L[CORE_START].ctrl_down[0].type == GGML_TYPE_Q8_0) { check_batch("ctrl_down Q8_0", L[CORE_START].ctrl_down[0], 2); check_batch("ctrl_down Q8_0", L[CORE_START].ctrl_down[0], 4); }
             if (L[0].gate_inp.type == GGML_TYPE_F16) { check_batch("router F16", L[0].gate_inp, 2); check_batch("router F16", L[0].gate_inp, 4); }
+        }
+        // 6. Q3_K SDOT LM-head CPU+GPU split accuracy + speed (T=1 and batched T=4 with inline softcap)
+        if (output.type == GGML_TYPE_Q3_K) {
+            ensure_cpu_pool();
+            float * x = (float *) b_x.contents;
+            for (int i = 0; i < N_EMBD; ++i) x[i] = sinf(i * 0.23f) * 0.5f;
+            {
+                id<MTLCommandBuffer> c = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                mv(e, output.type, output.ne[0], n_vocab, res, output.off, b_x, 0, b_logits, 0);
+                ew(e, "ink_softcap", {n_vocab, softcap, 0, 0, 0}, {b_logits});
+                [e endEncoding]; [c commit]; [c waitUntilCompleted];
+            }
+            const int check_n = 4096;
+            std::vector<float> ref_lg((const float *) b_logits.contents, (const float *) b_logits.contents + check_n);
+            std::vector<float> got_lg(check_n, 0.0f);
+            cpu_pool.begin_active();
+            cpu_pool.run_q3k_lm_slice((const uint8_t *) res.contents + output.off, ggml_row_size(output.type, N_EMBD),
+                                      N_EMBD, 0, check_n, x, softcap, got_lg.data(), true);
+            cpu_pool.end_active();
+            double num = 0, den = 0;
+            for (int i = 0; i < check_n; ++i) { double d = got_lg[i] - ref_lg[i]; num += d * d; den += (double) ref_lg[i] * ref_lg[i]; }
+            const double rel = sqrt(num / std::max(den, 1e-30));
+            const bool bad = rel > 8e-3;
+            fails += bad;
+
+            const int RL = 8;
+            double t_lm[5] = {};
+            const int pcts[5] = {0, 25, 35, 45, 55};
+            for (int pi = 0; pi < 5; ++pi) {
+                const int n_cpu = (n_vocab * pcts[pi] / 100) & ~31;
+                const int n_gpu = (n_vocab - n_cpu) & ~31;
+                const double t0 = now_s();
+                cpu_pool.begin_active();
+                for (int r = 0; r < RL; ++r) {
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                    mv(e, output.type, output.ne[0], n_gpu, res, output.off, b_x, 0, b_logits, 0);
+                    ew(e, "ink_softcap", {n_gpu, softcap, 0, 0, 0}, {b_logits});
+                    [e endEncoding];
+                    [c commit];
+                    if (n_cpu > 0) {
+                        cpu_pool.run_q3k_lm_slice((const uint8_t *) res.contents + output.off, ggml_row_size(output.type, N_EMBD),
+                                                  N_EMBD, n_gpu, n_vocab, x, softcap, (float *) b_logits.contents, true);
+                    }
+                    [c waitUntilCompleted];
+                }
+                cpu_pool.end_active();
+                t_lm[pi] = (now_s() - t0) / RL;
+            }
+            fprintf(stderr, "cpu_hybrid Q3_K SDOT lm_head: rel %.2e %s | GPU100 %5.2f ms | C25 %5.2f (%.2fx) | C35 %5.2f (%.2fx) | C45 %5.2f (%.2fx) | C55 %5.2f (%.2fx)\n",
+                    rel, bad ? "FAIL" : "OK",
+                    t_lm[0] * 1e3, t_lm[1] * 1e3, t_lm[0] / t_lm[1],
+                    t_lm[2] * 1e3, t_lm[0] / t_lm[2], t_lm[3] * 1e3, t_lm[0] / t_lm[3],
+                    t_lm[4] * 1e3, t_lm[0] / t_lm[4]);
+
+            // Batched T=4 Q3_K SDOT LM-head split accuracy + speed (unified inline softcap + dst_stride = n_vocab_pad)
+            for (int t = 1; t < 4; ++t) for (int i = 0; i < N_EMBD; ++i) x[t * N_EMBD + i] = sinf(i * 0.23f + t) * 0.5f;
+            std::vector<float> ref_l4;
+            {
+                id<MTLCommandBuffer> c = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                mv_batch_ggml(e, output.type, output.ne[0], output.ne[1], res, output.off, b_x, 0, 4, b_logits, 0, softcap);
+                [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                ref_l4.assign((const float *) b_logits.contents, (const float *) b_logits.contents + 4 * n_vocab_pad);
+            }
+            double t_lmb[3] = {}, rel_b4 = 0.0;
+            const int bpcts[3] = {0, 35, 50};
+            for (int pi = 0; pi < 3; ++pi) {
+                const int n_cpu = (n_vocab * bpcts[pi] / 100) & ~31;
+                const int n_gpu = (n_vocab - n_cpu) & ~31;
+                const double t0 = now_s();
+                cpu_pool.begin_active();
+                for (int r = 0; r < RL; ++r) {
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                    mv_batch_ggml(e, output.type, output.ne[0], n_gpu, res, output.off, b_x, 0, 4, b_logits, 0, softcap, n_vocab_pad);
+                    [e endEncoding];
+                    [c commit];
+                    if (n_cpu > 0) {
+                        cpu_pool.run_q3k_lm_batch((const uint8_t *) res.contents + output.off, ggml_row_size(output.type, N_EMBD),
+                                                  N_EMBD, 4, n_vocab_pad, n_gpu, n_vocab, x, softcap, (float *) b_logits.contents);
+                    }
+                    [c waitUntilCompleted];
+                }
+                cpu_pool.end_active();
+                t_lmb[pi] = (now_s() - t0) / RL;
+                if (pi == 2) {
+                    const float * got4 = (const float *) b_logits.contents;
+                    double n4 = 0, d4 = 0;
+                    for (int t = 0; t < 4; ++t)
+                        for (int i = 0; i < n_vocab; ++i) {
+                            double diff = got4[t * n_vocab_pad + i] - ref_l4[t * n_vocab_pad + i];
+                            n4 += diff * diff;
+                            d4 += (double) ref_l4[t * n_vocab_pad + i] * ref_l4[t * n_vocab_pad + i];
+                        }
+                    rel_b4 = sqrt(n4 / std::max(d4, 1e-30));
+                }
+            }
+            const bool bad_b4 = rel_b4 > 8e-3;
+            fails += bad_b4;
+            fprintf(stderr, "cpu_hybrid Q3_K T=4  lm_head: rel %.2e %s | GPU100 %5.2f ms | C35 %5.2f (%.2fx) | C50 %5.2f (%.2fx)\n",
+                    rel_b4, bad_b4 ? "FAIL" : "OK",
+                    t_lmb[0] * 1e3, t_lmb[1] * 1e3, t_lmb[0] / t_lmb[1], t_lmb[2] * 1e3, t_lmb[0] / t_lmb[2]);
         }
         return fails;
     }

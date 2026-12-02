@@ -1240,7 +1240,10 @@ kernel void ink_moe_reduce(
     const int i = gid.x, t = gid.y;
     if (i >= a.n || t >= a.T) return;
     float acc = 0.0f;
-    for (int j = 0; j < a.k; ++j) acc += wt[t * a.k + j] * y[(int64_t) rows[t * a.k + j] * a.n + i];
+    for (int j = 0; j < a.k; ++j) {
+        const float w = wt[t * a.k + j];
+        if (w != 0.0f) acc += w * y[(int64_t) rows[t * a.k + j] * a.n + i];
+    }
     out[(int64_t) t * a.n + i] = acc;
 }
 
@@ -1871,6 +1874,11 @@ struct ink_route_args {
     float   w_scale;
     float   prob_tau;
     int32_t min_k;
+    float   top_p;          // 0 = off; (0,1) = top-p; (-1,0) = resident-mass top-p
+    float   miss_sub_ratio; // <0 = legacy unconditional sub; >=10 = drop misses & renorm; (0..10) = prob-ratio gated sub
+    int32_t miss_min_res;   // minimum resident experts to keep when dropping misses
+    int32_t cpu_k;          // number of experts routed to CPU tail slots [topk - cpu_k .. topk - 1]
+    float   rescue_tau;     // if > 0, misses with share >= rescue_tau go to CPU exact rescue (slot = -(ex+2))
 };
 
 kernel void ink_gpu_route(
@@ -1894,13 +1902,20 @@ kernel void ink_gpu_route(
     threadgroup float   sh_sg_v[4];
     threadgroup int32_t sh_sg_i[4];
     threadgroup int32_t sh_chosen[8];
+    threadgroup int32_t sh_chosen_sl[8];
+    threadgroup float   sh_miss_prob[8];
     threadgroup int32_t sh_best;
     threadgroup int32_t sh_nk;
+    threadgroup int32_t sh_nhit;
+    threadgroup int32_t sh_nm;
+    threadgroup int32_t sh_sub_limit;
+    threadgroup int32_t sh_min_res;
 
     const int idx = a.ip * 128 + (int) tid;
     const float my_prob = 1.0f / (1.0f + exp(-router[tid]));
     const int32_t my_slot = slot_tbl[idx];
-    float my_sel = my_prob + probs_b[idx] + (my_slot >= 0 ? a.cache_prior : 0.0f);
+    const float orig_sel = my_prob + probs_b[idx] + (my_slot >= 0 ? a.cache_prior : 0.0f);
+    float my_sel = orig_sel;
     sh_prob[tid] = my_prob;
     sh_slot[tid] = my_slot;
 
@@ -1924,43 +1939,119 @@ kernel void ink_gpu_route(
     }
 
     if (tid == 0) {
+        const bool res_top_p = (a.top_p < 0.0f && a.top_p > -1.0f);
+        const bool use_top_p = (a.top_p > 0.0f && a.top_p < 1.0f) || res_top_p;
+        const float tp_val   = res_top_p ? -a.top_p : a.top_p;
+        if (use_top_p || a.prob_tau > 0.0f || a.miss_sub_ratio >= 0.0f) {
+            for (int i = 1; i < a.topk; ++i) {
+                const int32_t ex = sh_chosen[i];
+                const float pv = sh_prob[ex];
+                int j = i - 1;
+                while (j >= 0 && sh_prob[sh_chosen[j]] < pv) {
+                    sh_chosen[j + 1] = sh_chosen[j];
+                    --j;
+                }
+                sh_chosen[j + 1] = ex;
+            }
+        }
         float psum = 0.0f;
         for (int k = 0; k < a.topk; ++k) psum += sh_prob[sh_chosen[k]];
         int target_k = a.topk;
-        if (a.prob_tau > 0.0f) {
-            const float thresh = a.prob_tau * psum;
-            int kept = 0;
+        const int eff_min_k = min(a.min_k, a.topk);
+        const float rescue_thresh = a.rescue_tau * psum;
+        int nk = 0, nhit = 0, nm = 0, n_rescue = 0;
+        if (res_top_p) {
+            const float mass_goal = tp_val * psum;
+            float cum = 0.0f;
             for (int k = 0; k < a.topk; ++k) {
-                if (k < a.min_k || sh_prob[sh_chosen[k]] >= thresh) sh_chosen[kept++] = sh_chosen[k];
+                const int ex = sh_chosen[k];
+                const int32_t sl = sh_slot[ex];
+                if (sl >= 0) {
+                    sh_chosen[nk] = ex;
+                    sh_chosen_sl[nk] = sl;
+                    hits[nhit++] = ex;
+                    cum += sh_prob[ex];
+                    nk++;
+                    if (nk >= eff_min_k && cum >= mass_goal) break;
+                } else {
+                    sh_miss_prob[nm] = sh_prob[ex];
+                    misses[nm++] = ex;
+                    if (a.cpu_k > 0 && a.rescue_tau > 0.0f && sh_prob[ex] >= rescue_thresh && n_rescue < a.cpu_k) {
+                        sh_chosen[nk] = ex;
+                        sh_chosen_sl[nk] = -(ex + 2);
+                        cum += sh_prob[ex];
+                        n_rescue++;
+                        nk++;
+                        if (nk >= eff_min_k && cum >= mass_goal) break;
+                    }
+                }
             }
-            target_k = kept;
-        }
-        int nk = 0, nm = 0;
-        for (int k = 0; k < target_k; ++k) {
-            const int ex = sh_chosen[k];
-            const int32_t sl = sh_slot[ex];
-            if (sl >= 0) {
-                sh_chosen[nk] = ex;
-                ids[nk] = sl;
-                rsc[nk] = gu_sc[a.ip * 128 + ex];
-                rows[nk] = nk;
-                hits[nk] = ex;
-                nk++;
-            } else {
-                misses[nm++] = ex;
+            target_k = max(nk, min(a.topk, max(1, a.miss_min_res)));
+        } else {
+            if (use_top_p) {
+                const float mass_goal = tp_val * psum;
+                float cum = 0.0f;
+                int kept = 0;
+                for (int k = 0; k < a.topk; ++k) {
+                    cum += sh_prob[sh_chosen[k]];
+                    kept = k + 1;
+                    if (kept >= eff_min_k && cum >= mass_goal) break;
+                }
+                target_k = kept;
+            } else if (a.prob_tau > 0.0f) {
+                const float thresh = a.prob_tau * psum;
+                int kept = 0;
+                for (int k = 0; k < a.topk; ++k) {
+                    if (k < eff_min_k || sh_prob[sh_chosen[k]] >= thresh) sh_chosen[kept++] = sh_chosen[k];
+                }
+                target_k = kept;
+            }
+            for (int k = 0; k < target_k; ++k) {
+                const int ex = sh_chosen[k];
+                const int32_t sl = sh_slot[ex];
+                if (sl >= 0) {
+                    sh_chosen[nk] = ex;
+                    sh_chosen_sl[nk] = sl;
+                    hits[nhit++] = ex;
+                    nk++;
+                } else {
+                    sh_miss_prob[nm] = sh_prob[ex];
+                    misses[nm++] = ex;
+                    if (a.cpu_k > 0 && a.rescue_tau > 0.0f && sh_prob[ex] >= rescue_thresh && n_rescue < a.cpu_k) {
+                        sh_chosen[nk] = ex;
+                        sh_chosen_sl[nk] = -(ex + 2);
+                        n_rescue++;
+                        nk++;
+                    }
+                }
             }
         }
         for (int k = nm; k < a.n_used; ++k) misses[k] = -1;
         sh_nk = nk;
-        sh_sg_i[0] = target_k; // reuse to broadcast target_k
+        sh_nhit = nhit;
+        sh_nm = nm;
+        const int mres = min(target_k, max(1, a.miss_min_res));
+        sh_min_res = mres;
+        sh_sub_limit = (a.miss_sub_ratio >= 10.0f || res_top_p) ? mres : target_k;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Parallel resident substitution for any deferred misses
-    const int target_k = sh_sg_i[0];
-    int nk = sh_nk;
-    if (my_slot < 0) my_sel = -1e30f;
-    while (nk < target_k) {
+    // Parallel resident substitution (skipped when miss_sub_ratio >= 10 and nk >= miss_min_res, or gated by prob ratio)
+    const int sub_limit = sh_sub_limit;
+    const int orig_nk = sh_nk;
+    const int nm = sh_nm;
+    const int min_res = sh_min_res;
+    int nk = orig_nk;
+    if (nk < sub_limit) {
+        if (my_slot < 0) {
+            my_sel = -1e30f;
+        } else if (a.miss_sub_ratio >= 0.0f) {
+            bool taken = false;
+            for (int k = 0; k < orig_nk; ++k) if ((int) tid == sh_chosen[k]) taken = true;
+            my_sel = taken ? -1e30f : orig_sel;
+        }
+    }
+    while (nk < sub_limit) {
         const float sg_max = simd_max(my_sel);
         const int32_t cand = (my_sel == sg_max) ? (int32_t) tid : 128;
         const int32_t sg_idx = simd_min(cand);
@@ -1971,13 +2062,17 @@ kernel void ink_gpu_route(
             for (int g = 0; g < 4; ++g) {
                 if (sh_sg_v[g] > bv || (sh_sg_v[g] == bv && sh_sg_i[g] < best)) { bv = sh_sg_v[g]; best = sh_sg_i[g]; }
             }
+            if (best >= 0 && a.miss_sub_ratio >= 0.0f && a.miss_sub_ratio < 10.0f && nk >= min_res) {
+                const int sub_i = nk - orig_nk;
+                if (sub_i < nm && sh_prob[best] < a.miss_sub_ratio * sh_miss_prob[sub_i]) {
+                    best = -1;
+                }
+            }
             sh_best = best;
             if (best >= 0) {
                 sh_chosen[nk] = best;
-                ids[nk] = sh_slot[best];
-                rsc[nk] = gu_sc[a.ip * 128 + best];
-                rows[nk] = nk;
-                hits[nk] = best;
+                sh_chosen_sl[nk] = sh_slot[best];
+                hits[sh_nhit++] = best;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1987,19 +2082,66 @@ kernel void ink_gpu_route(
     }
 
     if (tid == 0) {
+        for (int k = sh_nhit; k < a.n_used; ++k) hits[k] = -1;
         float ksum = 0.0f;
         for (int k = 0; k < nk; ++k) ksum += sh_prob[sh_chosen[k]];
         const float inv = a.w_scale / (ksum + 1e-20f);
-        for (int k = 0; k < nk; ++k) {
-            const int ex = sh_chosen[k];
-            wt[k] = sh_prob[ex] * inv * dn_sc[a.ip * 128 + ex];
-        }
-        for (int k = nk; k < a.n_used; ++k) {
+
+        for (int k = 0; k < a.n_used; ++k) {
             ids[k] = -1;
             wt[k] = 0.0f;
             rsc[k] = 1.0f;
             rows[k] = k;
-            hits[k] = -1;
+        }
+
+        if (a.cpu_k <= 0) {
+            for (int k = 0; k < nk; ++k) {
+                const int ex = sh_chosen[k];
+                ids[k] = sh_chosen_sl[k];
+                wt[k] = sh_prob[ex] * inv * dn_sc[a.ip * 128 + ex];
+                rsc[k] = gu_sc[a.ip * 128 + ex];
+                rows[k] = k;
+            }
+        } else {
+            // Partition active experts: GPU owns [0 .. gpu_k - 1], CPU owns [gpu_k .. topk - 1].
+            const int gpu_k = a.topk - a.cpu_k;
+            int cpu_pos = gpu_k;
+            int gpu_pos = 0;
+            int32_t res_ex[8], res_sl[8];
+            int n_res = 0;
+            for (int k = 0; k < nk; ++k) {
+                if (sh_chosen_sl[k] <= -2 && cpu_pos < a.topk) {
+                    const int ex = sh_chosen[k];
+                    ids[cpu_pos]  = sh_chosen_sl[k];
+                    wt[cpu_pos]   = sh_prob[ex] * inv * dn_sc[a.ip * 128 + ex];
+                    rsc[cpu_pos]  = gu_sc[a.ip * 128 + ex];
+                    rows[cpu_pos] = cpu_pos;
+                    cpu_pos++;
+                } else {
+                    res_ex[n_res] = sh_chosen[k];
+                    res_sl[n_res] = sh_chosen_sl[k];
+                    n_res++;
+                }
+            }
+            const int free_cpu = a.topk - cpu_pos;
+            const int n_res_cpu = n_res > 0 ? min(free_cpu, max(n_res - gpu_k, (n_res - 1) / 3)) : 0;
+            const int n_res_gpu = n_res - n_res_cpu;
+            for (int i = 0; i < n_res_gpu; ++i) {
+                const int ex = res_ex[i];
+                ids[gpu_pos]  = res_sl[i];
+                wt[gpu_pos]   = sh_prob[ex] * inv * dn_sc[a.ip * 128 + ex];
+                rsc[gpu_pos]  = gu_sc[a.ip * 128 + ex];
+                rows[gpu_pos] = gpu_pos;
+                gpu_pos++;
+            }
+            for (int i = n_res_gpu; i < n_res; ++i) {
+                const int ex = res_ex[i];
+                ids[cpu_pos]  = res_sl[i];
+                wt[cpu_pos]   = sh_prob[ex] * inv * dn_sc[a.ip * 128 + ex];
+                rsc[cpu_pos]  = gu_sc[a.ip * 128 + ex];
+                rows[cpu_pos] = cpu_pos;
+                cpu_pos++;
+            }
         }
     }
 }
@@ -2014,9 +2156,12 @@ struct ink_route_batch_args {
     float   w_scale;
     float   prob_tau;
     int32_t min_k;
+    float   top_p;
+    float   miss_sub_ratio;
+    int32_t miss_min_res;
 };
 
-// Parallel 128-thread batched GPU routing (T <= 8), deduplicates resident experts into U <= 64 unique experts
+// Parallel 128-thread batched GPU routing (T <= 8): exact parity with ink_gpu_route (top_p, res_top_p, prob_tau, miss drop/sub)!
 kernel void ink_gpu_route_batch(
         constant ink_route_batch_args & a [[buffer(0)]],
         device const float *   router     [[buffer(1)]],   // [T][128]
@@ -2041,9 +2186,12 @@ kernel void ink_gpu_route_batch(
     threadgroup float   sh_sg_v[4];
     threadgroup int32_t sh_sg_i[4];
     threadgroup int32_t sh_chosen[8];
+    threadgroup float   sh_miss_prob[8];
     threadgroup int32_t sh_best;
     threadgroup int32_t sh_nk;
-    threadgroup int32_t sh_tk;
+    threadgroup int32_t sh_nm;
+    threadgroup int32_t sh_sub_limit;
+    threadgroup int32_t sh_min_res;
     threadgroup int32_t sh_U;
 
     const int idx = a.ip * 128 + (int) tid;
@@ -2055,9 +2203,15 @@ kernel void ink_gpu_route_batch(
     if (tid == 0) sh_U = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const bool res_top_p = (a.top_p < 0.0f && a.top_p > -1.0f);
+    const bool use_top_p = (a.top_p > 0.0f && a.top_p < 1.0f) || res_top_p;
+    const float tp_val   = res_top_p ? -a.top_p : a.top_p;
+    const int eff_min_k  = min(a.min_k, a.topk);
+
     for (int t = 0; t < a.T; ++t) {
         const float my_prob = 1.0f / (1.0f + exp(-router[t * 128 + (int) tid]));
-        float my_sel = my_prob + my_pb + my_cp;
+        const float orig_sel = my_prob + my_pb + my_cp;
+        float my_sel = orig_sel;
         sh_prob[tid] = my_prob;
 
         // Parallel top-k selection across all 128 threads (4 simdgroups)
@@ -2080,40 +2234,97 @@ kernel void ink_gpu_route_batch(
         }
 
         if (tid == 0) {
+            if (use_top_p || a.prob_tau > 0.0f || a.miss_sub_ratio >= 0.0f) {
+                for (int i = 1; i < a.topk; ++i) {
+                    const int32_t ex = sh_chosen[i];
+                    const float pv = sh_prob[ex];
+                    int j = i - 1;
+                    while (j >= 0 && sh_prob[sh_chosen[j]] < pv) {
+                        sh_chosen[j + 1] = sh_chosen[j];
+                        --j;
+                    }
+                    sh_chosen[j + 1] = ex;
+                }
+            }
             float psum = 0.0f;
             for (int k = 0; k < a.topk; ++k) psum += sh_prob[sh_chosen[k]];
             int target_k = a.topk;
-            if (a.prob_tau > 0.0f) {
-                const float thresh = a.prob_tau * psum;
-                int kept = 0;
-                for (int k = 0; k < a.topk; ++k) {
-                    if (k < a.min_k || sh_prob[sh_chosen[k]] >= thresh) sh_chosen[kept++] = sh_chosen[k];
-                }
-                target_k = kept;
-            }
             int nk = 0, nm = 0;
-            for (int k = 0; k < target_k; ++k) {
-                const int ex = sh_chosen[k];
-                if (sh_slot[ex] >= 0) {
-                    sh_chosen[nk] = ex;
-                    hits[t * a.n_used + nk] = ex;
-                    nk++;
-                } else {
-                    misses[t * a.n_used + nm] = ex;
-                    nm++;
+            if (res_top_p) {
+                const float mass_goal = tp_val * psum;
+                float cum = 0.0f;
+                for (int k = 0; k < a.topk; ++k) {
+                    const int ex = sh_chosen[k];
+                    if (sh_slot[ex] >= 0) {
+                        sh_chosen[nk] = ex;
+                        hits[t * a.n_used + nk] = ex;
+                        cum += sh_prob[ex];
+                        nk++;
+                        if (nk >= eff_min_k && cum >= mass_goal) break;
+                    } else {
+                        sh_miss_prob[nm] = sh_prob[ex];
+                        misses[t * a.n_used + nm] = ex;
+                        nm++;
+                    }
+                }
+                target_k = max(nk, min(a.topk, max(1, a.miss_min_res)));
+            } else {
+                if (use_top_p) {
+                    const float mass_goal = tp_val * psum;
+                    float cum = 0.0f;
+                    int kept = 0;
+                    for (int k = 0; k < a.topk; ++k) {
+                        cum += sh_prob[sh_chosen[k]];
+                        kept = k + 1;
+                        if (kept >= eff_min_k && cum >= mass_goal) break;
+                    }
+                    target_k = kept;
+                } else if (a.prob_tau > 0.0f) {
+                    const float thresh = a.prob_tau * psum;
+                    int kept = 0;
+                    for (int k = 0; k < a.topk; ++k) {
+                        if (k < eff_min_k || sh_prob[sh_chosen[k]] >= thresh) sh_chosen[kept++] = sh_chosen[k];
+                    }
+                    target_k = kept;
+                }
+                for (int k = 0; k < target_k; ++k) {
+                    const int ex = sh_chosen[k];
+                    if (sh_slot[ex] >= 0) {
+                        sh_chosen[nk] = ex;
+                        hits[t * a.n_used + nk] = ex;
+                        nk++;
+                    } else {
+                        sh_miss_prob[nm] = sh_prob[ex];
+                        misses[t * a.n_used + nm] = ex;
+                        nm++;
+                    }
                 }
             }
             for (int k = nm; k < a.n_used; ++k) misses[t * a.n_used + k] = -1;
             sh_nk = nk;
-            sh_tk = target_k;
+            sh_nm = nm;
+            const int mres = min(target_k, max(1, a.miss_min_res));
+            sh_min_res = mres;
+            sh_sub_limit = (a.miss_sub_ratio >= 10.0f || res_top_p) ? mres : target_k;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Parallel resident substitution for any deferred misses
-        const int target_k = sh_tk;
-        int nk = sh_nk;
-        if (my_slot < 0) my_sel = -1e30f;
-        while (nk < target_k) {
+        const int sub_limit = sh_sub_limit;
+        const int orig_nk = sh_nk;
+        const int nm = sh_nm;
+        const int min_res = sh_min_res;
+        int nk = orig_nk;
+        if (nk < sub_limit) {
+            if (my_slot < 0) {
+                my_sel = -1e30f;
+            } else if (a.miss_sub_ratio >= 0.0f) {
+                bool taken = false;
+                for (int k = 0; k < orig_nk; ++k) if ((int) tid == sh_chosen[k]) taken = true;
+                my_sel = taken ? -1e30f : orig_sel;
+            }
+        }
+        while (nk < sub_limit) {
             const float sg_max = simd_max(my_sel);
             const int32_t cand = (my_sel == sg_max) ? (int32_t) tid : 128;
             const int32_t sg_idx = simd_min(cand);
@@ -2123,6 +2334,12 @@ kernel void ink_gpu_route_batch(
                 int best = -1; float bv = -1e29f;
                 for (int g = 0; g < 4; ++g) {
                     if (sh_sg_v[g] > bv || (sh_sg_v[g] == bv && sh_sg_i[g] < best)) { bv = sh_sg_v[g]; best = sh_sg_i[g]; }
+                }
+                if (best >= 0 && a.miss_sub_ratio >= 0.0f && a.miss_sub_ratio < 10.0f && nk >= min_res) {
+                    const int sub_i = nk - orig_nk;
+                    if (sub_i < nm && sh_prob[best] < a.miss_sub_ratio * sh_miss_prob[sub_i]) {
+                        best = -1;
+                    }
                 }
                 sh_best = best;
                 if (best >= 0) {
@@ -2590,7 +2807,7 @@ kernel void ink_mv_f16_batch(
 
 // Fast Q3_K LM head + fused softcap (NR=4, NSG=2, ib16 -> 90% SIMD lane util on ne00=2304, 4x lower reg pressure!)
 struct ink_mv_q3k_softcap_args { int32_t ne00; int32_t ne01; uint64_t nb01; float softcap; };
-struct ink_mv_q3k_batch_args   { int32_t ne00; int32_t ne01; int32_t T; uint64_t nb01; float softcap; };
+struct ink_mv_q3k_batch_args   { int32_t ne00; int32_t ne01; int32_t T; int32_t dst_stride; uint64_t nb01; float softcap; };
 
 kernel void ink_mv_q3_K_softcap(
         constant ink_mv_q3k_softcap_args & a [[buffer(0)]],
@@ -2723,12 +2940,13 @@ kernel void ink_mv_q3_K_batch_t2(
     }
     const float v00 = simd_sum(s0_0), v01 = simd_sum(s0_1);
     const float v10 = simd_sum(s1_0), v11 = simd_sum(s1_1);
+    const int64_t dstr = a.dst_stride > 0 ? (int64_t) a.dst_stride : (int64_t) a.ne01;
     if (tiisg == 0) {
         dst[first_row] = a.softcap > 0.0f ? a.softcap * tanh(v00 / a.softcap) : v00;
-        dst[(int64_t) a.ne01 + first_row] = a.softcap > 0.0f ? a.softcap * tanh(v10 / a.softcap) : v10;
+        dst[dstr + first_row] = a.softcap > 0.0f ? a.softcap * tanh(v10 / a.softcap) : v10;
         if (first_row + 1 < a.ne01) {
             dst[first_row + 1] = a.softcap > 0.0f ? a.softcap * tanh(v01 / a.softcap) : v01;
-            dst[(int64_t) a.ne01 + first_row + 1] = a.softcap > 0.0f ? a.softcap * tanh(v11 / a.softcap) : v11;
+            dst[dstr + first_row + 1] = a.softcap > 0.0f ? a.softcap * tanh(v11 / a.softcap) : v11;
         }
     }
 }
@@ -2786,9 +3004,10 @@ kernel void ink_mv_q3_K_batch(
         Q3K_T8_STEP(4, s4); Q3K_T8_STEP(5, s5); Q3K_T8_STEP(6, s6); Q3K_T8_STEP(7, s7);
         #undef Q3K_T8_STEP
     }
+    const int64_t dstr = a.dst_stride > 0 ? (int64_t) a.dst_stride : (int64_t) a.ne01;
     #define Q3K_T8_OUT(TIDX, ACC) if (a.T > TIDX) { \
         const float tot = simd_sum(ACC); \
-        if (tiisg == 0) dst[(int64_t)(TIDX) * a.ne01 + r0] = a.softcap > 0.0f ? a.softcap * tanh(tot / a.softcap) : tot; \
+        if (tiisg == 0) dst[(int64_t)(TIDX) * dstr + r0] = a.softcap > 0.0f ? a.softcap * tanh(tot / a.softcap) : tot; \
     }
     Q3K_T8_OUT(0, s0); Q3K_T8_OUT(1, s1); Q3K_T8_OUT(2, s2); Q3K_T8_OUT(3, s3);
     Q3K_T8_OUT(4, s4); Q3K_T8_OUT(5, s5); Q3K_T8_OUT(6, s6); Q3K_T8_OUT(7, s7);
