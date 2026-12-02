@@ -25,6 +25,12 @@ enum MoeDtype : uint8_t {
     DTYPE_Q2L128 = 2, // 36 B / 128 weights = 2.25 bpw (half d, half m, qs[32] = 2x16B byte-striped)
 };
 
+// InkPackHeader::flags bits
+static constexpr uint32_t FLAG_AWQ_FOLDED      = (1u << 0); // AWQ scales folded into norms/weights
+static constexpr uint32_t FLAG_QGR_FUSED       = (1u << 1); // blk.il.attn_qgr concatenates q+gate+rel (+k+v if qgr_has_kv_mask)
+static constexpr uint32_t FLAG_SCALES_FOLDED   = (1u << 2); // gu_scale/dn_scale folded into Q2L blocks
+static constexpr uint32_t FLAG_CONTIG_LOSSLESS = (1u << 3); // Zero-pruning (128/layer) native ggml_type MoE laid out contiguously as [gu_e | dn_e]
+
 // Standard extensible section tags (4CC little-endian)
 static constexpr uint32_t TAG_SHRT = 0x54524853u; // "SHRT" - 2-stage LM-head shortlist (SVD / cluster)
 static constexpr uint32_t TAG_VCFG = 0x47464356u; // "VCFG" - per-visit 48-visit routing/skip budgets

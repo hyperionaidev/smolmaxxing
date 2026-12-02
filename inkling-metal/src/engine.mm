@@ -67,6 +67,7 @@ struct Group {
     id<MTLBuffer> gu_bank = nil, dn_bank = nil;  // slot s: gu_bank + s*gu_bytes, dn_bank + s*dn_bytes
     int next_run = 0;                            // where the next contiguous prefill run starts
     int core_fill = 0;                           // prefill: pinned core slots [0..core_fill) survive cyclic passes
+    int warm_core_fill = 0;                      // pre-warmed core slots preserved across reset()
     std::unique_ptr<std::atomic<int>[]> pending; // per slot: reads in flight
     std::list<int> lru;
     std::vector<std::list<int>::iterator> pos;
@@ -622,9 +623,11 @@ struct Engine::Impl {
         const bool attn_q4      = getenv("INK_ATTN_Q4")      && atoi(getenv("INK_ATTN_Q4"))      != 0;
         const bool attn_q4k     = getenv("INK_ATTN_Q4K")     && atoi(getenv("INK_ATTN_Q4K"))     != 0;
         const bool attn_q5k     = getenv("INK_ATTN_Q5K")     && atoi(getenv("INK_ATTN_Q5K"))     != 0;
-        const bool attn_q6k     = getenv("INK_ATTN_Q6K")     && atoi(getenv("INK_ATTN_Q6K"))     != 0;
-        const bool attn_mix     = getenv("INK_ATTN_MIX")     && atoi(getenv("INK_ATTN_MIX"))     != 0;
-        const bool ctrl_f16     = getenv("INK_CTRL_FP16")    && atoi(getenv("INK_CTRL_FP16"))    != 0;
+        const bool attn_q6k      = getenv("INK_ATTN_Q6K")      && atoi(getenv("INK_ATTN_Q6K"))      != 0;
+        const bool attn_mix      = getenv("INK_ATTN_MIX")      && atoi(getenv("INK_ATTN_MIX"))      != 0;
+        const bool core_attn_q3k = getenv("INK_CORE_ATTN_Q3K") && atoi(getenv("INK_CORE_ATTN_Q3K")) != 0;
+        const bool router_q8     = getenv("INK_ROUTER_Q8")     && atoi(getenv("INK_ROUTER_Q8"))     != 0;
+        const bool ctrl_f16      = getenv("INK_CTRL_FP16")     && atoi(getenv("INK_CTRL_FP16"))     != 0;
         const bool ctrl_q8      = getenv("INK_CTRL_Q8")      && atoi(getenv("INK_CTRL_Q8"))      != 0;
         const bool ctrl_up_fp16 = getenv("INK_CTRL_UP_FP16") && atoi(getenv("INK_CTRL_UP_FP16")) != 0;
         const bool lm_q4        = getenv("INK_LM_Q4")        && atoi(getenv("INK_LM_Q4"))        != 0;
@@ -671,8 +674,12 @@ struct Engine::Impl {
             int conv = 0;
             ggml_type dst_t = t->type;
             const int64_t blk_align = (attn_target == GGML_TYPE_Q4_0) ? 32 : 256;
-            if ((attn_q4 || attn_q4k || attn_q5k || attn_q6k || (attn_mix && is_core_blk)) && is_attn_proj && (t->ne[0] % blk_align == 0)) {
+            if (core_attn_q3k && is_core_blk && is_attn_proj && (t->ne[0] % 256 == 0)) {
+                conv = 2; w.type = GGML_TYPE_Q3_K; dst_t = GGML_TYPE_Q3_K;
+            } else if ((attn_q4 || attn_q4k || attn_q5k || attn_q6k || (attn_mix && is_core_blk)) && is_attn_proj && (t->ne[0] % blk_align == 0)) {
                 conv = 2; w.type = attn_target; dst_t = attn_target;
+            } else if (router_q8 && is_router && (t->ne[0] % 32 == 0)) {
+                conv = 2; w.type = GGML_TYPE_Q8_0; dst_t = GGML_TYPE_Q8_0;
             } else if (!ctrl_f16 && !(ctrl_up_fp16 && is_ctrl_up) && (ctrl_q8 || attn_q4 || attn_q4k || attn_q5k || attn_q6k || attn_mix) && is_ctrl && (t->ne[0] % 32 == 0)) {
                 const ggml_type ct = ctrl_q8 ? GGML_TYPE_Q8_0 : ((!ctrl_up_fp16 && attn_target != GGML_TYPE_Q4_0 && (t->ne[0] % 256 == 0)) ? attn_target : GGML_TYPE_Q4_0);
                 conv = 2; w.type = ct; dst_t = ct;
@@ -965,9 +972,120 @@ struct Engine::Impl {
             int32_t * tbl = (int32_t *) b_slot_tbl.contents;
             for (int i = 0; i < N_PHYS * N_EXPERT; ++i) tbl[i] = -1;
             init_emap_mask(pb);
+            warm_cache_from_calib();
         }
         reset();
         return true;
+    }
+
+    // Startup sequential pre-warm of dynamic expert cache from calib_4096.bin (INK_WARM_CALIB=/path/to/calib.bin)
+    // Prioritizes 3x-visited Core experts into pinned slots [0..keep) first, then hottest Prelude/Coda experts.
+    void warm_cache_from_calib() {
+        const char * cal_path = getenv("INK_WARM_CALIB");
+        if (!cal_path || !cal_path[0]) return;
+        CalibData cal;
+        if (!cal.load(cal_path)) {
+            fprintf(stderr, "ink: INK_WARM_CALIB load failed: %s\n", cal_path);
+            return;
+        }
+        const bool core_only = getenv("INK_WARM_CORE_ONLY") && atoi(getenv("INK_WARM_CORE_ONLY")) != 0;
+        const double t0 = now_s();
+
+        // Normalize per-layer expert energy so each layer is comparable; weight Core layers by 3.0x (3 loop visits!)
+        double layer_tot[N_PHYS] = {};
+        for (int ip = 0; ip < N_PHYS; ++ip) {
+            for (int e = 0; e < N_EXPERT; ++e) layer_tot[ip] += cal.exp_energy[(size_t) ip * N_EXPERT + e] + 1e-12;
+        }
+
+        struct Cand { int ip; int ex; bool is_core; double score; };
+        std::vector<IOPool::Job> jobs;
+        const size_t piece = 1u << 20;
+        auto add_chunked = [&](uint64_t off, size_t len, uint8_t * dst) {
+            for (size_t d = 0; d < len; d += piece)
+                jobs.push_back({fd, off + d, std::min(piece, len - d), dst + d, nullptr});
+        };
+
+        int tot_warm = 0, core_warm = 0, edge_warm = 0;
+        size_t tot_bytes = 0;
+
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            Group & gr = groups[gi];
+            std::vector<Cand> cands;
+            double max_sc = 1e-12;
+            for (int ip = 0; ip < N_PHYS; ++ip) {
+                if (L[ip].ex.group != (int) gi) continue;
+                const bool is_core = (ip >= CORE_START && ip < CORE_END);
+                if (core_only && !is_core) continue;
+                const double vw = is_core ? (double) N_PASSES : 1.0;
+                for (int ex = 0; ex < N_EXPERT; ++ex) {
+                    if (!emap_mask.empty() && !emap_mask[ip * N_EXPERT + ex]) continue;
+                    const double sc = vw * ((cal.exp_energy[(size_t) ip * N_EXPERT + ex] + 1e-12) / layer_tot[ip]);
+                    if (sc > max_sc) max_sc = sc;
+                    cands.push_back({ip, ex, is_core, sc});
+                }
+            }
+            if (cands.empty()) continue;
+
+            // Core experts first (descending score), then Prelude/Coda (descending score)
+            std::sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) {
+                if (a.is_core != b.is_core) return a.is_core > b.is_core;
+                return a.score > b.score;
+            });
+            const int n_take = std::min((int) cands.size(), gr.n_slots);
+            cands.resize(n_take);
+
+            // Re-order within [core] and [edge] by (ip, ex) ascending so contiguous expert runs coalesce into large sequential NVMe reads!
+            auto core_end = std::partition_point(cands.begin(), cands.end(), [](const Cand & c) { return c.is_core; });
+            auto by_off = [](const Cand & a, const Cand & b) { return a.ip != b.ip ? a.ip < b.ip : a.ex < b.ex; };
+            std::sort(cands.begin(), core_end, by_off);
+            std::sort(core_end, cands.end(), by_off);
+
+            const int n_core_grp = (int)(core_end - cands.begin());
+            const bool use_pin = gr.n_slots >= 2 * N_EXPERT;
+            const int scratch_sz = gr.n_slots >= 3 * N_EXPERT ? 2 * N_EXPERT : N_EXPERT;
+            const int keep = use_pin ? gr.n_slots - scratch_sz : 0;
+            gr.warm_core_fill = std::min(n_core_grp, keep);
+            gr.core_fill = gr.warm_core_fill;
+
+            int run_ip = -1, run_ex = -1, run_s = -1, run_n = 0;
+            auto flush_run = [&]() {
+                if (run_n <= 0) return;
+                const ExpertSrc & e = L[run_ip].ex;
+                add_chunked(e.gu_off + (uint64_t) run_ex * e.gu_bytes, (size_t) run_n * e.gu_bytes,
+                            (uint8_t *) gr.gu_bank.contents + (size_t) run_s * gr.gu_bytes);
+                add_chunked(e.dn_off + (uint64_t) run_ex * e.dn_bytes, (size_t) run_n * e.dn_bytes,
+                            (uint8_t *) gr.dn_bank.contents + (size_t) run_s * gr.dn_bytes);
+                run_n = 0;
+            };
+
+            for (int s = 0; s < n_take; ++s) {
+                const Cand & c = cands[s];
+                const int64_t key = (int64_t) c.ip * N_EXPERT + c.ex;
+                gr.key_of[s] = key;
+                gr.slot_of[key] = s;
+                const float init_sc = (float)(1.0 + 4.0 * (c.score / max_sc));
+                cache_insert(gr, s, c.ip, true, init_sc);
+                const bool cont = (run_n > 0 && c.ip == run_ip && c.ex == run_ex + run_n && s == run_s + run_n);
+                if (!cont) { flush_run(); run_ip = c.ip; run_ex = c.ex; run_s = s; }
+                run_n++;
+                tot_warm++;
+                if (c.is_core) core_warm++; else edge_warm++;
+                tot_bytes += gr.stride;
+            }
+            flush_run();
+        }
+
+        // Single sorted sequential NVMe sweep across the file (~1.5-2.5 GB/s!)
+        std::sort(jobs.begin(), jobs.end(), [](const IOPool::Job & a, const IOPool::Job & b) { return a.off < b.off; });
+        if (!io.run_all(jobs)) {
+            fprintf(stderr, "ink: INK_WARM_CALIB I/O failed\n");
+            return;
+        }
+        sync_slot_table();
+        const double dt = now_s() - t0;
+        fprintf(stderr, "ink: warmed %d/%d experts (%.1f MiB, core=%d/1536, pre/coda=%d/1536) from %s in %.2f s (%.0f MB/s)\n",
+                tot_warm, N_PHYS * N_EXPERT, tot_bytes / 1048576.0, core_warm, edge_warm,
+                cal_path, dt, (tot_bytes / 1e6) / std::max(dt, 1e-6));
     }
 
     // Optional expert pruning mask for GGUF A/B diagnostics (INK_EMAP_PACK or INK_PRUNE_CALIB + INK_PRUNE_BUDGET)
@@ -1057,7 +1175,7 @@ struct Engine::Impl {
     void reset() {
         n_past = 0;
         memset(hist.contents, 0, hist.length);
-        for (auto & gr : groups) gr.core_fill = 0;
+        for (auto & gr : groups) gr.core_fill = gr.warm_core_fill;
         for (int i = 0; i < N_PHYS; ++i) prev_top0[i] = -1;
         memset(last_lm_wait_s, 0, sizeof(last_lm_wait_s));
     }
