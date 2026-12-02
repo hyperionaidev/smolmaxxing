@@ -3968,7 +3968,7 @@ kernel void ink_lm_svd_proj(
 // Stage 1 (T == 1): Strided 512B-coalesced U_R (int8 [V_pad, R]) @ z (float [R]) + softcap write + per-thread top-2 candidates.
 // Uses float4 accumulation to guarantee zero FP16 overflow on high-norm activations / WSVD projections.
 // Grid: (256, 1, 1), TG: (32, 4, 1) -> 1024 simdgroups x 8 rows/iter -> stride 8192 rows -> 16384 distinct candidates.
-struct ink_lm_svd_s1_args { int32_t R; int32_t V; int32_t V_pad; int32_t T; float softcap; };
+struct ink_lm_svd_s1_args { int32_t R; int32_t V; int32_t V_pad; int32_t T; float softcap; float tail_damp; };
 
 kernel void ink_lm_svd_stage1_q8_t1(
         constant ink_lm_svd_s1_args & a [[buffer(0)]],
@@ -4025,7 +4025,8 @@ kernel void ink_lm_svd_stage1_q8_t1(
         s += simd_shuffle_xor(s, 2);
         if (lane == 0) {
             const float raw = s * float(U_sc[row]);
-            logits[row] = a.softcap > 0.0f ? a.softcap * tanh(raw / a.softcap) : raw;
+            const float tr  = raw - a.tail_damp;
+            logits[row] = a.softcap > 0.0f ? a.softcap * tanh(tr / a.softcap) : tr;
             if (raw > best0) {
                 best1 = best0; id1 = id0;
                 best0 = raw;   id0 = row;
@@ -4109,7 +4110,8 @@ kernel void ink_lm_svd_stage1_q8_batch(
             s += simd_shuffle_xor(s, 2);
             if (lane == 0) {
                 const float raw = s * sc;
-                logits[(uint64_t)(t0 + lt) * a.V_pad + row] = a.softcap > 0.0f ? a.softcap * tanh(raw / a.softcap) : raw;
+                const float tr  = raw - a.tail_damp;
+                logits[(uint64_t)(t0 + lt) * a.V_pad + row] = a.softcap > 0.0f ? a.softcap * tanh(tr / a.softcap) : tr;
                 if (raw > best0[lt]) {
                     best1[lt] = best0[lt]; id1[lt] = id0[lt];
                     best0[lt] = raw;       id0[lt] = row;

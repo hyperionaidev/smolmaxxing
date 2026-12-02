@@ -44,8 +44,8 @@ if [ ! -f "$OUT/shrt_hyb.bin" ]; then
 fi
 
 echo ""
-echo "=== [2] 4-Stage + End-to-End SHRT & Kernel selftest ==="
-env "${BASE_ENV[@]}" INK_SHRT_PATH="$OUT/shrt_hyb.bin" INK_SHRT_K=1024 \
+echo "=== [2] 4-Stage SHRT + DSpark (split_jp & par_inject) + Kernel selftest ==="
+env "${BASE_ENV[@]}" INK_SHRT_PATH="$OUT/shrt_hyb.bin" INK_SHRT_K=1024 INK_DSPARK_MODEL="$DSPARK" \
   "$BUILD/ink-check" selftest "$MODEL" golden/logits_heldout.bin
 
 echo ""
@@ -89,21 +89,26 @@ fi
 echo ""
 echo "=== [5] DSpark [4,22,40,47] 100%-Lossless Speculative Decode (target >= 30-45+ tok/s pure prose!) ==="
 if [ -f "$DSPARK" ]; then
-  echo "--- 5a. Lossless exact-match proof (32 tok, K=4, INK_SPEC_VERIFY=1) ---"
-  env "${BASE_ENV[@]}" INK_SHRT_PATH="$SHRT_BEST" INK_SHRT_K=1024 INK_VCFG_PATH="$OUT/vcfg_mild.bin" \
-    INK_DSPARK_MODEL="$DSPARK" INK_DSPARK_ONLY=1 INK_SPEC_K=4 INK_DECODE=32 INK_SPEC_VERIFY=1 \
+  echo "--- 5a. Lossless proof (32 tok, K=3, exact Q3_K target + exact Q3_K DSpark, INK_CORE_PIN=1) ---"
+  env "${BASE_ENV[@]}" INK_CORE_PIN=1 INK_SHRT_PATH="$SHRT_BEST" INK_SHRT_K=1024 INK_SHRT_DRAFT_ONLY=1 INK_DSPARK_SHRT=0 \
+    INK_DSPARK_MODEL="$DSPARK" INK_DSPARK_ONLY=1 INK_SPEC_K=3 INK_DECODE=32 INK_SPEC_VERIFY=1 \
     "$BUILD/ink-check" spec "$MODEL" golden/logits_heldout.bin
 
-  for K in 3 4 5 6; do
-    echo "--- 5b. Pure Prose DSpark K=${K} (128 tok, vcfg_mild) ---"
-    env "${BASE_ENV[@]}" INK_SHRT_PATH="$SHRT_BEST" INK_SHRT_K=1024 INK_VCFG_PATH="$OUT/vcfg_mild.bin" \
-      INK_DSPARK_MODEL="$DSPARK" INK_DSPARK_ONLY=1 INK_SPEC_K=$K INK_DECODE=128 \
-      "$BUILD/ink-check" spec "$MODEL" golden/logits_heldout.bin
+  echo "--- 5b. Pure Prose DSpark K=3,4,5 (128 tok, SHRT_DRAFT_ONLY=1, DSpark SHRT=1 vs 0) ---"
+  for DS_SH in 0 1; do
+    for K in 3 4 5; do
+      echo "--- 5b. Pure Prose DSpark K=${K} DS_SHRT=${DS_SH} (128 tok, vcfg_mild, CPU_LM_PCT=50) ---"
+      env "${BASE_ENV[@]}" INK_CORE_PIN=1 INK_CPU_LM_PCT=50 INK_SHRT_PATH="$SHRT_BEST" INK_SHRT_K=1024 \
+        INK_SHRT_DRAFT_ONLY=1 INK_DSPARK_SHRT=$DS_SH INK_VCFG_PATH="$OUT/vcfg_mild.bin" \
+        INK_DSPARK_MODEL="$DSPARK" INK_DSPARK_ONLY=1 INK_SPEC_K=$K INK_DECODE=128 \
+        "$BUILD/ink-check" spec "$MODEL" golden/logits_heldout.bin
+    done
   done
 
-  echo "--- 5c. Combined Suffix + DSpark K=5 (256 tok, vcfg_mild) ---"
-  env "${BASE_ENV[@]}" INK_SHRT_PATH="$SHRT_BEST" INK_SHRT_K=1024 INK_VCFG_PATH="$OUT/vcfg_mild.bin" \
-    INK_DSPARK_MODEL="$DSPARK" INK_SPEC_K=5 INK_DECODE=256 \
+  echo "--- 5c. Combined Suffix + DSpark K=4 (256 tok, vcfg_mild, CPU_LM_PCT=50) ---"
+  env "${BASE_ENV[@]}" INK_CORE_PIN=1 INK_CPU_LM_PCT=50 INK_SHRT_PATH="$SHRT_BEST" INK_SHRT_K=1024 \
+    INK_SHRT_DRAFT_ONLY=1 INK_DSPARK_SHRT=1 INK_VCFG_PATH="$OUT/vcfg_mild.bin" \
+    INK_DSPARK_MODEL="$DSPARK" INK_SPEC_K=4 INK_DECODE=256 \
     "$BUILD/ink-check" spec "$MODEL" golden/logits_heldout.bin
 fi
 

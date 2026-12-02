@@ -241,7 +241,11 @@ struct Engine::Impl {
     // ---------------------------------------------------------- SHRT (2-stage SVD LM-head) + VCFG + cal_dump
     ink_spec::ShrtHeader shrt_hdr{};
     id<MTLBuffer> b_shrt = nil, b_shrt_z = nil, b_shrt_cand_sc = nil, b_shrt_cand_id = nil, b_shrt_ids = nil;
-    int shrt_K = 0;
+    int   shrt_K = 0;
+    float shrt_tail_damp  = getenv("INK_SHRT_TAIL_DAMP")  ? (float) atof(getenv("INK_SHRT_TAIL_DAMP")) : 4.0f;
+    bool  shrt_draft_only = getenv("INK_SHRT_DRAFT_ONLY") && atoi(getenv("INK_SHRT_DRAFT_ONLY")) != 0;
+    bool  ds_shrt_enable  = !getenv("INK_DSPARK_SHRT")    || atoi(getenv("INK_DSPARK_SHRT")) != 0;
+    bool  ds_defer_inject = !getenv("INK_DSPARK_DEFER_INJECT") || atoi(getenv("INK_DSPARK_DEFER_INJECT")) != 0;
 
     ink_spec::VcfgSection vcfg{};
     bool has_vcfg = false;
@@ -284,9 +288,10 @@ struct Engine::Impl {
             [e dispatchThreadgroups:MTLSizeMake((R + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         }
         bar();
-        // Stage 1: U_R @ z -> approx softcapped logits + 16384 candidates/token
+        // Stage 1: U_R @ z -> approx softcapped logits (damped tail kills false-positive spikes!) + 16384 candidates/token
         {
-            struct { int32_t R, V, V_pad, T; float softcap; } a = {R, n_vocab, n_vocab_pad, T, eff_sc};
+            const float eff_damp = (eff_sc > 0.0f) ? shrt_tail_damp : 0.0f;
+            struct { int32_t R, V, V_pad, T; float softcap, tail_damp; } a = {R, n_vocab, n_vocab_pad, T, eff_sc, eff_damp};
             if (T == 1) {
                 [e setComputePipelineState:pipe_lit("ink_lm_svd_stage1_q8_t1")];
                 [e setBytes:&a length:sizeof(a) atIndex:0];
@@ -365,7 +370,9 @@ struct Engine::Impl {
     bool   ds_no_markov = false;
     std::vector<uint8_t>  ds_w2_q4;   // [n_vocab * (R/2)] packed signed int4 (+8 bias), 24.4 MiB RAM (0 SSD faults!)
     std::vector<uint16_t> ds_w2_sc;   // [n_vocab] FP16 per-row scale (0.38 MiB)
-    std::vector<uint16_t> ds_w1_pre;  // hot-16384 BF16 rows of markov_w1 (8.0 MiB)
+    std::vector<uint8_t>  ds_w1_q4;   // [n_vocab * (R/2)] wired int4 markov_w1 (24.4 MiB RAM, kills 3.5 ms SSD page faults!)
+    std::vector<uint16_t> ds_w1_sc;   // [n_vocab] FP16 per-row scale (0.38 MiB)
+    std::vector<uint16_t> ds_w1_pre;  // hot-16384 exact BF16 rows of markov_w1 (8.0 MiB)
     std::unordered_map<int32_t, std::vector<float>> ds_w1_cache;
     double ds_t_inject = 0.0, ds_t_draft_gpu = 0.0, ds_t_markov = 0.0;
     uint64_t ds_n_drafts = 0;
@@ -615,16 +622,37 @@ struct Engine::Impl {
                     dst[j] = (uint8_t)(((q0 + 8) & 0x0F) | (((q1 + 8) & 0x0F) << 4));
                 }
             }
-            // Preload hot-16384 rows of markov_w1 (8.0 MiB)
+            // Preload hot-16384 exact BF16 rows of markov_w1 (8.0 MiB) + quantize all 200k rows to wired int4 (24.8 MiB -> 0 SSD faults!)
             const int n_pre = std::min(16384, n_vocab);
             ds_w1_pre.resize((size_t) n_pre * R);
             memcpy(ds_w1_pre.data(), (const uint8_t *) ds_mmap + ds_w1_off, (size_t) n_pre * ds_w1_row);
+            if (ds_w1_off > 0) {
+                ds_w1_q4.resize((size_t) n_vocab * half_R);
+                ds_w1_sc.resize((size_t) n_vocab);
+                const uint8_t * w1_src = (const uint8_t *) ds_mmap + ds_w1_off;
+                for (int v = 0; v < n_vocab; ++v) {
+                    const uint16_t * row = (const uint16_t *)(w1_src + (uint64_t) v * ds_w1_row);
+                    float amax = 0.0f, tmp[256];
+                    for (int r = 0; r < R; ++r) { tmp[r] = bf16_to_f32(row[r]); amax = fmaxf(amax, fabsf(tmp[r])); }
+                    const float sc = amax > 0.0f ? (amax / 7.0f) : 0.0f;
+                    const uint16_t sc_h = ggml_fp32_to_fp16(sc);
+                    const float sc_q = ggml_fp16_to_fp32(sc_h);
+                    ds_w1_sc[v] = sc_h;
+                    const float inv = sc_q > 0.0f ? (1.0f / sc_q) : 0.0f;
+                    uint8_t * dst = ds_w1_q4.data() + (size_t) v * half_R;
+                    for (int j = 0; j < half_R; ++j) {
+                        int q0 = (int) lroundf(tmp[2 * j + 0] * inv); q0 = std::max(-7, std::min(7, q0));
+                        int q1 = (int) lroundf(tmp[2 * j + 1] * inv); q1 = std::max(-7, std::min(7, q1));
+                        dst[j] = (uint8_t)(((q0 + 8) & 0x0F) | (((q1 + 8) & 0x0F) << 4));
+                    }
+                }
+            }
         }
 
         ds_active = true;
         ds_pos = 0;
         if (opt.verbose) {
-            const double w2_mib = (ds_w2_q4.size() + ds_w2_sc.size() * 2 + ds_w1_pre.size() * 2) / 1048576.0;
+            const double w2_mib = (ds_w2_q4.size() + ds_w2_sc.size() * 2 + ds_w1_q4.size() + ds_w1_sc.size() * 2 + ds_w1_pre.size() * 2) / 1048576.0;
             fprintf(stderr, "ink: loaded DSpark %s (%d blocks %s, wired %.1f MiB + markov_ram %.1f MiB, taps=[%d,%d,%d,%d], neox=%d, no_markov=%d)\n",
                     path.c_str(), ds_n_layers, ggml_type_name(blk_target), total / 1048576.0, w2_mib,
                     ds_tap_ord[0], ds_tap_ord[1], ds_tap_ord[2], ds_tap_ord[3], ds_rope_neox, (int) ds_no_markov);
@@ -906,7 +934,8 @@ struct Engine::Impl {
         }
         ds_rmsnorm(enc, b_ds_cur, 0, ds_out_norm, b_ds_x, 0, N_EMBD, B, ds_eps);
         bar();
-        if (b_shrt != nil && output.type == GGML_TYPE_Q3_K) {
+        const bool ds_use_shrt = (ds_shrt_enable && b_shrt != nil && output.type == GGML_TYPE_Q3_K);
+        if (ds_use_shrt) {
             lm_head_shrt(enc, b_ds_x, (size_t) N_EMBD * 4, K_draft, 0.0f);
         } else {
             mv_batch_ggml(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_ds_x, (size_t) N_EMBD * 4, K_draft, b_logits, 0, 0.0f, n_vocab_pad);
@@ -916,7 +945,7 @@ struct Engine::Impl {
         ds_t_draft_gpu += (tg1 - tg0);
 
         // 3. 4-P-core Split Markov RNN head (reads static 90% of joint_proj ONCE across all K_draft slots -> <0.6 ms!)
-        const bool use_shrt_cands = (b_shrt != nil && output.type == GGML_TYPE_Q3_K);
+        const bool use_shrt_cands = ds_use_shrt;
         const int32_t * shrt_ids = use_shrt_cands ? (const int32_t *) b_shrt_ids.contents : nullptr;
         if (ds_no_markov) {
             for (int i = 0; i < K_draft; ++i) {
@@ -1011,6 +1040,14 @@ struct Engine::Impl {
             if (prev < n_w1_pre) {
                 const uint16_t * w1r = ds_w1_pre.data() + (size_t) prev * R;
                 for (int r = 0; r < R; ++r) w1_dst[r] = bf16_to_f32(w1r[r]);
+            } else if (!ds_w1_q4.empty()) {
+                const uint8_t * qp = ds_w1_q4.data() + (size_t) prev * half_R;
+                const float sc = fp16_u16_to_f32(ds_w1_sc[prev]);
+                for (int j = 0; j < half_R; ++j) {
+                    const uint8_t b = qp[j];
+                    w1_dst[2 * j + 0] = sc * (float)((int)(b & 0x0F) - 8);
+                    w1_dst[2 * j + 1] = sc * (float)((int)(b >> 4)   - 8);
+                }
             } else {
                 auto it = ds_w1_cache.find(prev);
                 if (it != ds_w1_cache.end()) {
@@ -3762,8 +3799,9 @@ struct Engine::Impl {
             if (cal_mode) append_fp16(b_x, cal_fin);
             if (want_logits) {
                 tag("lm_head");
+                const bool use_shrt_tgt = (b_shrt != nil && !shrt_draft_only && !dump && output.type == GGML_TYPE_Q3_K);
                 if (all_logits && T > 1) {
-                    if (T <= 8 && b_shrt != nil && !dump && output.type == GGML_TYPE_Q3_K) {
+                    if (T <= 8 && use_shrt_tgt) {
                         lm_head_shrt(enc, b_x, 0, T);
                     } else if (T <= 8 && !prof && !dump && cpu_lm_pct > 0 && output.type == GGML_TYPE_Q3_K) {
                         const int n_cpu = (n_vocab * cpu_lm_pct / 100) & ~31;
@@ -3783,7 +3821,7 @@ struct Engine::Impl {
                         bar();
                         ew(enc, "ink_softcap", {T * n_vocab_pad, softcap, 0, 0, 0}, {b_logits});
                     }
-                } else if (b_shrt != nil && !dump && output.type == GGML_TYPE_Q3_K) {
+                } else if (use_shrt_tgt) {
                     lm_head_shrt(enc, b_x, (size_t)(T - 1) * N_EMBD * 4, 1);
                 } else if (T == 1 && !prof && !dump && cpu_lm_pct > 0 && output.type == GGML_TYPE_Q3_K) {
                     const int n_cpu = (n_vocab * cpu_lm_pct / 100) & ~31;
@@ -4847,7 +4885,8 @@ struct Engine::Impl {
                             if (in_k[v]) {
                                 max_s2_err = std::max(max_s2_err, (double) fabsf(got_row[v] - ref_row[v]));
                             } else {
-                                float ref_s1 = softcap > 0.0f ? softcap * tanhf(raw_cpu[v] / softcap) : raw_cpu[v];
+                                float tr = raw_cpu[v] - (softcap > 0.0f ? shrt_tail_damp : 0.0f);
+                                float ref_s1 = softcap > 0.0f ? softcap * tanhf(tr / softcap) : tr;
                                 max_s1_err = std::max(max_s1_err, (double) fabsf(got_row[v] - ref_s1));
                             }
                         }
@@ -4879,6 +4918,116 @@ struct Engine::Impl {
                             max_z_err, max_s1_err, max_s2_err, sel_top1, Tt, sel_top128, Tt * 128,
                             exact_am, Tt, am_in_k, Tt, kl_sum / Tt, ok_s ? "OK" : "FAIL");
                 }
+            }
+            // DSpark unit verification (when INK_DSPARK_MODEL is loaded):
+            // (a) 4-P-core pre-split joint_proj vs direct single-threaded joint_proj
+            // (b) Parallel n_tok<=8 encode_dspark_inject vs sequential reference (ds_kc, ds_vc, b_ds_f_rnn)
+            if (ds_active && ds_joint_proj.ok()) {
+                const int R = ds_markov_rank;
+                const int n_out = 3 * R, n_joint = 2 * R + 2 * N_EMBD;
+                const int nb_j = n_joint / 32, nb_dyn = (2 * R) / 32, nb_hid = N_EMBD / 32;
+                const uint8_t * jp_base = (const uint8_t *) ds_res.contents + ds_joint_proj.off;
+                const size_t jp_row_b = ggml_row_size(GGML_TYPE_Q8_0, n_joint);
+                const float * jp_b = ds_joint_proj_b.ok() ? (const float *)((const uint8_t *) ds_res.contents + ds_joint_proj_b.off) : nullptr;
+                std::vector<float> t_frnn(N_EMBD), t_hid(4 * N_EMBD), t_dyn(2 * R);
+                for (int i = 0; i < N_EMBD; ++i) t_frnn[i] = sinf(i * 0.13f);
+                for (int i = 0; i < 4 * N_EMBD; ++i) t_hid[i] = cosf(i * 0.17f);
+                for (int i = 0; i < 2 * R; ++i) t_dyn[i] = sinf(i * 0.29f);
+                std::vector<int8_t> fq(N_EMBD), hq(4 * N_EMBD), dq(2 * R);
+                std::vector<float>  fd(nb_hid), hd(4 * nb_hid), dd(nb_dyn);
+                ds_quant_q8_blocks(t_frnn.data(), nb_hid, fq.data(), fd.data());
+                for (int s = 0; s < 4; ++s) ds_quant_q8_blocks(t_hid.data() + (size_t) s * N_EMBD, nb_hid, hq.data() + (size_t) s * N_EMBD, hd.data() + (size_t) s * nb_hid);
+                ds_quant_q8_blocks(t_dyn.data(), nb_dyn, dq.data(), dd.data());
+                std::vector<float> joint_full(n_joint);
+                memcpy(joint_full.data(), t_dyn.data(), (size_t) 2 * R * 4);
+                memcpy(joint_full.data() + 2 * R, t_hid.data() + (size_t) 2 * N_EMBD, (size_t) N_EMBD * 4);
+                memcpy(joint_full.data() + 2 * R + N_EMBD, t_frnn.data(), (size_t) N_EMBD * 4);
+                std::vector<int8_t> jq(n_joint); std::vector<float> jd(nb_j);
+                ds_quant_q8_blocks(joint_full.data(), nb_j, jq.data(), jd.data());
+                double max_jp_err = 0.0;
+                for (int o = 0; o < n_out; ++o) {
+                    const uint8_t * rp = jp_base + (size_t) o * jp_row_b;
+                    float got = (jp_b ? jp_b[o] : 0.0f)
+                              + ds_q8_dot_range(rp, 0, nb_dyn, dq.data(), dd.data())
+                              + ds_q8_dot_range(rp, nb_dyn, nb_dyn + nb_hid, hq.data() + (size_t) 2 * N_EMBD, hd.data() + (size_t) 2 * nb_hid)
+                              + ds_q8_dot_range(rp, nb_dyn + nb_hid, nb_dyn + 2 * nb_hid, fq.data(), fd.data());
+                    float ref = (jp_b ? jp_b[o] : 0.0f) + ds_q8_dot_range(rp, 0, nb_j, jq.data(), jd.data());
+                    max_jp_err = std::max(max_jp_err, (double) fabsf(got - ref));
+                }
+
+                // Compare parallel encode_dspark_inject (n_tok=3) vs sequential path
+                float * taps = (float *) b_ds_taps.contents;
+                for (int i = 0; i < 4 * 5 * N_EMBD; ++i) taps[i] = sinf(i * 0.07f) * 0.5f;
+                begin();
+                encode_dspark_inject(enc, 3, 0, 5);
+                end_wait();
+                std::vector<float> frnn_par((const float *) b_ds_f_rnn.contents, (const float *) b_ds_f_rnn.contents + N_EMBD);
+                std::vector<uint16_t> kc_par[3], vc_par[3];
+                for (int il = 0; il < ds_n_layers; ++il) {
+                    kc_par[il].assign((const uint16_t *) ds_kc[il].contents, (const uint16_t *) ds_kc[il].contents + 3 * KV_W);
+                    vc_par[il].assign((const uint16_t *) ds_vc[il].contents, (const uint16_t *) ds_vc[il].contents + 3 * KV_W);
+                }
+                // Run sequential path explicitly (pos0=8)
+                begin();
+                if (ds_markov_ctx_mix.ok()) {
+                    struct { int32_t D, n_taps, T, tap_stride; float eps; } ma = {N_EMBD, 4, 3, 5, ds_eps};
+                    [enc setComputePipelineState:pipe_lit("ink_dspark_ctx_mix")];
+                    [enc setBytes:&ma length:sizeof(ma) atIndex:0];
+                    [enc setBuffer:b_ds_taps offset:0 atIndex:1];
+                    [enc setBuffer:ds_res offset:ds_markov_ctx_mix.off atIndex:2];
+                    [enc setBuffer:ds_res offset:ds_markov_ctx_norm.off atIndex:3];
+                    [enc setBuffer:b_ds_ctx offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(3, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    bar();
+                    copy(enc, b_ds_ctx, (size_t) 2 * N_EMBD * 4, b_ds_f_rnn, 0, N_EMBD);
+                    bar();
+                }
+                for (int il = 0; il < ds_n_layers; ++il) {
+                    const auto & l = ds_L[il];
+                    struct { int32_t D, n_taps, T, tap_stride; float eps; } ma = {N_EMBD, 4, 3, 5, ds_eps};
+                    [enc setComputePipelineState:pipe_lit("ink_dspark_ctx_mix")];
+                    [enc setBytes:&ma length:sizeof(ma) atIndex:0];
+                    [enc setBuffer:b_ds_taps offset:0 atIndex:1];
+                    [enc setBuffer:ds_res offset:l.ctx_mix.off atIndex:2];
+                    [enc setBuffer:ds_res offset:l.ctx_norm.off atIndex:3];
+                    [enc setBuffer:b_ds_ctx offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(3, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    bar();
+                    ds_proj(enc, l.wk_ctx, b_ds_ctx, 3, b_ds_k);
+                    ds_proj(enc, l.wv_ctx, b_ds_ctx, 3, b_ds_v);
+                    bar();
+                    ds_rmsnorm(enc, b_ds_k, 0, l.k_ctx_norm, b_ds_k, 0, HEAD_DIM, 3 * N_HEAD_KV, ds_eps);
+                    bar();
+                    struct { int32_t n_heads, head_dim, pos0, T; float freq_base; int32_t neox; } ra = {N_HEAD_KV, HEAD_DIM, 0, 3, ds_rope_base, ds_rope_neox};
+                    [enc setComputePipelineState:pipe_lit("ink_dspark_rope")];
+                    [enc setBytes:&ra length:sizeof(ra) atIndex:0];
+                    [enc setBuffer:b_ds_k offset:0 atIndex:1];
+                    [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, 3, 1) threadsPerThreadgroup:MTLSizeMake(HEAD_DIM / 2, 1, 1)];
+                    bar();
+                    struct { int32_t width, cell0, ring, T; } ka = {KV_W, 0, 0, 3};
+                    [enc setComputePipelineState:pipe_lit("ink_kv_store")];
+                    [enc setBytes:&ka length:sizeof(ka) atIndex:0];
+                    [enc setBuffer:b_ds_k offset:0 atIndex:1]; [enc setBuffer:b_ds_v offset:0 atIndex:2];
+                    [enc setBuffer:ds_kc[il] offset:0 atIndex:3]; [enc setBuffer:ds_vc[il] offset:0 atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(KV_W, 3, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    bar();
+                }
+                end_wait();
+                double max_frnn_err = 0.0, max_kv_err = 0.0;
+                const float * frnn_seq = (const float *) b_ds_f_rnn.contents;
+                for (int i = 0; i < N_EMBD; ++i) max_frnn_err = std::max(max_frnn_err, (double) fabsf(frnn_par[i] - frnn_seq[i]));
+                for (int il = 0; il < ds_n_layers; ++il) {
+                    const uint16_t * ks = (const uint16_t *) ds_kc[il].contents;
+                    const uint16_t * vs = (const uint16_t *) ds_vc[il].contents;
+                    for (int i = 0; i < 3 * KV_W; ++i) {
+                        max_kv_err = std::max(max_kv_err, (double) fabsf(fp16_u16_to_f32(kc_par[il][i]) - fp16_u16_to_f32(ks[i])));
+                        max_kv_err = std::max(max_kv_err, (double) fabsf(fp16_u16_to_f32(vc_par[il][i]) - fp16_u16_to_f32(vs[i])));
+                    }
+                }
+                const bool ok_ds = (max_jp_err < 1e-3 && max_frnn_err < 1e-4 && max_kv_err < 1e-3);
+                if (!ok_ds) fails++;
+                fprintf(stderr, "DSpark selftest: split_jp=%.2e | par_inject frnn=%.2e kv=%.2e %s\n",
+                        max_jp_err, max_frnn_err, max_kv_err, ok_ds ? "OK" : "FAIL");
             }
         }
         return fails;
@@ -4943,7 +5092,7 @@ struct Engine::Impl {
     }
     void dspark_commit(int n_accepted) {
         if (!ds_active || n_accepted <= 0) return;
-        if (n_accepted <= 8) {
+        if (ds_defer_inject && n_accepted <= 8) {
             // Defer into the next Metal CB (dspark_draft or ubatch) -> 0 extra CB submit/wait!
             ds_pend_n = n_accepted;
             ds_pend_pos0 = last_verify_pos0;
