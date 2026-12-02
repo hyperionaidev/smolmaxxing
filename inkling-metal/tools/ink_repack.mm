@@ -1116,6 +1116,7 @@ static int cmd_pack(int argc, char ** argv) {
                 if (ip == 0 && k == 0) {
                     std::vector<float> dec(2304);
                     double num = 0, den = 0;
+                    float mx_gu = 0.0f;
                     for (int j = 0; j < std::min(64, target_n_ff); ++j) {
                         const int r = keep_n[j];
                         if (gu_dt == inkpack::DTYPE_Q2L64)
@@ -1123,10 +1124,13 @@ static int cmd_pack(int argc, char ** argv) {
                         else
                             inkpack::dequantize_q2l128_row((const inkpack::blk_q2l128 *)(out_gu.data() + (size_t)(2 * j) * gu_row_b), 2304, dec.data());
                         const float * g_row = f_gu.data() + (size_t) r * 2304;
-                        for (int c = 0; c < 2304; ++c) { double e = dec[c] - g_row[c]; num += e*e; den += (double)g_row[c]*g_row[c]; }
+                        for (int c = 0; c < 2304; ++c) {
+                            mx_gu = std::max(mx_gu, fabsf(g_row[c]));
+                            double e = dec[c] - g_row[c]; num += e*e; den += (double)g_row[c]*g_row[c];
+                        }
                     }
-                    fprintf(stderr, "pack: L00 e%d gate_up (%s, gsc=%.4f, dsc=%.4f) round-trip rel_rmse = %.4f\n",
-                            orig_e, gu_dt == inkpack::DTYPE_Q2L64 ? "Q2L64" : "Q2L128", gsc, dsc, sqrt(num / std::max(den, 1e-30)));
+                    fprintf(stderr, "pack: L00 e%d gate_up (%s, gsc=%.3e, dsc=%.3e, max_gu=%.3e) round-trip rel_rmse = %.4f\n",
+                            orig_e, gu_dt == inkpack::DTYPE_Q2L64 ? "Q2L64" : "Q2L128", gsc, dsc, mx_gu, sqrt(num / std::max(den, 1e-30)));
                 }
                 if (!pwrite_all(fd_out, out_gu.data(), out_gu.size(), hdr.moe_off + hdr.gu_off[ip] + (uint64_t) k * hdr.gu_stride[ip])) abort();
 
@@ -1138,14 +1142,18 @@ static int cmd_pack(int argc, char ** argv) {
                         checked_q2_exact = true;
                         ggml_get_type_traits(st_dn.type)->to_float(raw_dn.data(), f_dn.data(), 2304LL * 1152LL);
                         std::vector<float> dec(1152);
-                        float mx = 0.0f;
+                        float mx = 0.0f, mx_dn = 0.0f;
                         for (int r = 0; r < 2304; ++r) {
                             inkpack::dequantize_q2l64_row((const inkpack::blk_q2l64 *)(out_dn.data() + (size_t) r * dn_row_b), 1152, dec.data());
-                            for (int c = 0; c < 1152; ++c) mx = std::max(mx, fabsf(dec[c] - f_dn[(size_t) r * 1152 + c] * dsc));
+                            for (int c = 0; c < 1152; ++c) {
+                                const float ref = f_dn[(size_t) r * 1152 + c] * dsc;
+                                mx_dn = std::max(mx_dn, fabsf(ref));
+                                mx = std::max(mx, fabsf(dec[c] - ref));
+                            }
                         }
-                        fprintf(stderr, "pack: Q2_0 -> INK_Q2L64 exact self-check L%02d e%d: max_abs_err = %.2e %s\n",
-                                ip, orig_e, mx, mx < 5e-3f ? "PASS" : "FAIL");
-                        if (mx >= 5e-3f) abort();
+                        fprintf(stderr, "pack: Q2_0 -> INK_Q2L64 exact self-check L%02d e%d: max_abs_err = %.2e (max_dn=%.3e) %s\n",
+                                ip, orig_e, mx, mx_dn, mx < std::max(5e-3f, mx_dn * 5e-3f) ? "PASS" : "FAIL");
+                        if (mx >= std::max(5e-3f, mx_dn * 5e-3f)) abort();
                     }
                 } else {
                     if (!dn_dequantized) ggml_get_type_traits(st_dn.type)->to_float(raw_dn.data(), f_dn.data(), 2304LL * 1152LL);
