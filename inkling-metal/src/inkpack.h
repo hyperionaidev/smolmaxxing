@@ -239,8 +239,13 @@ static inline void unpack_qs64(const uint8_t qs[16], uint8_t q[64]) {
     }
 }
 
-// Reference FP16 <-> FP32 conversion (self-contained, zero ggml dependency in header)
+// Reference FP16 <-> FP32 conversion (uses native ARM64 __fp16 when available, exact IEEE-754 fallback otherwise)
 static inline float fp16_bits_to_f32(uint16_t h) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    __fp16 v;
+    memcpy(&v, &h, 2);
+    return (float) v;
+#else
     const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
     uint32_t e = (h >> 10) & 0x1Fu;
     uint32_t m = h & 0x03FFu;
@@ -261,9 +266,18 @@ static inline float fp16_bits_to_f32(uint16_t h) {
     float f;
     memcpy(&f, &u, 4);
     return f;
+#endif
 }
 
 static inline uint16_t f32_to_fp16_bits(float x) {
+    if (x > 65504.0f)  x = 65504.0f;
+    if (x < -65504.0f) x = -65504.0f;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    __fp16 v = (__fp16) x;
+    uint16_t h;
+    memcpy(&h, &v, 2);
+    return h;
+#else
     uint32_t u;
     memcpy(&u, &x, 4);
     const uint32_t s = (u >> 16) & 0x8000u;
@@ -272,13 +286,16 @@ static inline uint16_t f32_to_fp16_bits(float x) {
     if (e <= 0) {
         if (e < -10) return (uint16_t) s;
         m = (m | 0x00800000u) >> (1 - e);
-        return (uint16_t)(s | ((m + 0x00001000u) >> 13));
+        return (uint16_t)(s + ((m + 0x00001000u) >> 13));
     } else if (e >= 31) {
         if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)(s | 0x7E00u); // NaN
-        return (uint16_t)(s | 0x7BFFu); // clamp finite max to avoid Inf
+        return (uint16_t)(s | 0x7BFFu);
     }
-    const uint32_t r = s | ((uint32_t) e << 10) | ((m + 0x00001000u) >> 13);
-    return (uint16_t) r;
+    // Note: use '+' (NOT '|') so mantissa rounding carry properly increments exponent e!
+    const uint32_t exp_mant = ((uint32_t) e << 10) + ((m + 0x00001000u) >> 13);
+    if (exp_mant >= 0x7C00u) return (uint16_t)(s | 0x7BFFu);
+    return (uint16_t)(s | exp_mant);
+#endif
 }
 
 // 100% bit-exact lossless conversion from ggml Q2_0 block (64 weights, w = d*(q-1)) to byte-striped blk_q2l64
