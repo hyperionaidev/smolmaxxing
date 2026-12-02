@@ -52,10 +52,13 @@ static ink_spec::VcfgSection make_preset(int pre_tk, int pre_mk, float pre_tp,
 
 int main(int argc, char ** argv) {
     const std::string dir = argc >= 2 ? argv[1] : ".";
-    // Mild (~avg_k 5.8): targets >=93-94% top-1 on 0-miss .inkpack
+    // Qual (~avg_k 6.6): ultra-safe >=93.5-94% top-1 preset (full Prelude/Coda, trims only low-delta P1/P2 L07-10)
+    auto qual = make_preset(8, 7, 0.97f,  8, 5, 0.92f,  7, 4, 0.88f,  5, 3, 0.82f,  7, 4, 0.88f,  5, 2, 0.78f,  8, 7, 0.97f);
+    // Mild (~avg_k 5.8): targets >=92.5-93.5% top-1 with ~25% less MoE compute/DRAM on BOTH prefill and decode
     auto mild = make_preset(8, 6, 0.94f,  7, 4, 0.88f,  6, 3, 0.85f,  5, 2, 0.78f,  6, 3, 0.84f,  4, 2, 0.72f,  8, 6, 0.94f);
-    // Fast (~avg_k 4.8): targets >=91-93% top-1 with ~35-40% less MoE compute/DRAM on BOTH prefill and decode!
+    // Fast (~avg_k 4.8): targets >=90.5-92% top-1 with ~38% less MoE compute/DRAM on BOTH prefill and decode
     auto fast = make_preset(7, 5, 0.90f,  6, 3, 0.84f,  5, 3, 0.80f,  4, 2, 0.70f,  5, 2, 0.78f,  3, 1, 0.65f,  7, 5, 0.90f);
+    write_vcfg(dir + "/vcfg_qual.bin", qual);
     write_vcfg(dir + "/vcfg_mild.bin", mild);
     write_vcfg(dir + "/vcfg_fast.bin", fast);
     return 0;
