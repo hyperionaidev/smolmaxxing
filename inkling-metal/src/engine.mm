@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 
 #include "engine.h"
+#include "calib_data.h"
 #include "cpu_hybrid.h"
 
 #include "ggml.h"
@@ -165,6 +166,7 @@ private:
 struct Engine::Impl {
     Options opt;
     DumpFn dump;
+    CalibData * calib = nullptr;
     Stats st;
     int UB = 256;
 
@@ -1738,6 +1740,21 @@ struct Engine::Impl {
             rmsnorm(enc, in[2], 0, &l.v_inp_norm, 1, in[2], 0, N_EMBD, T, eps);
         }
         bar();
+        if (calib) {
+            end_wait();
+            if (swa) {
+                const int n_in = loop ? 3 : 1;
+                for (int j = 0; j < n_in; ++j)
+                    CalibData::add_sq_rows(&calib->attn_q_sq[(size_t) ip * N_EMBD], (const float *) in[j].contents, T, N_EMBD);
+                calib->attn_q_cnt[ip] += (uint64_t) T * n_in;
+            } else {
+                CalibData::add_sq_rows(&calib->attn_q_sq[(size_t) ip * N_EMBD], (const float *) in[0].contents, T, N_EMBD);
+                CalibData::add_sq_rows(&calib->attn_k_sq[(size_t) ip * N_EMBD], (const float *) in[1].contents, T, N_EMBD);
+                CalibData::add_sq_rows(&calib->attn_v_sq[(size_t) ip * N_EMBD], (const float *) in[2].contents, T, N_EMBD);
+                calib->attn_q_cnt[ip] += T; calib->attn_k_cnt[ip] += T; calib->attn_v_cnt[ip] += T;
+            }
+            begin();
+        }
         tag("qkv_proj");
         if (T == 1 && fused_qkv && l.wq.type == GGML_TYPE_Q4_0 &&
             l.wgate.type == l.wq.type && l.rel.type == l.wq.type) {
@@ -1904,6 +1921,12 @@ struct Engine::Impl {
         if (!gate_fused) {
             ew(enc, "ink_gate_sigmoid", {T * N_Q, 0, 0, 0, 0}, {b_att, b_gate});
             bar();
+        }
+        if (calib) {
+            end_wait();
+            CalibData::add_sq_rows(&calib->attn_o_sq[(size_t) ip * N_Q], (const float *) b_att.contents, T, N_Q);
+            calib->attn_o_cnt[ip] += T;
+            begin();
         }
         proj(enc, l.wo, b_att, T, b_o);
         bar();
@@ -2542,6 +2565,33 @@ struct Engine::Impl {
                 start[x] = r;
                 for (int i : by[x]) { src[r] = i / N_USED; rows[i] = r; wt[i] = wts[i]; rsc[r] = e.gu_scale[x]; r++; }
             }
+            if (calib) {
+                const float * bx = (const float *) b_x.contents;
+                const float * bfi = (const float *) b_ffn_inp.contents;
+                CalibData::add_sq_rows(&calib->ffn_in_sq[(size_t) ip * N_EMBD], bx, T, N_EMBD);
+                calib->ffn_in_cnt[ip] += T;
+                double in_nrm = 0.0;
+                for (int t = 0; t < T; ++t) {
+                    const float * row_in = bfi + (size_t) t * N_EMBD;
+                    double s2 = 0.0;
+                    for (int c = 0; c < N_EMBD; ++c) s2 += (double) row_in[c] * (double) row_in[c];
+                    in_nrm += sqrt(s2);
+                }
+                calib->visit_in_norm[il] += in_nrm;
+                for (int x : uniq) {
+                    float * ex_x = &calib->exp_x_sq[((size_t) ip * N_EXPERT + x) * N_EMBD];
+                    double psum_e = 0.0;
+                    for (int i : by[x]) {
+                        const int t = i / N_USED;
+                        const float * xr = bx + (size_t) t * N_EMBD;
+                        for (int c = 0; c < N_EMBD; ++c) ex_x[c] += xr[c] * xr[c];
+                        psum_e += (double) fabsf(wts[i]);
+                    }
+                    calib->exp_count[(size_t) ip * N_EXPERT + x] += (uint64_t) by[x].size();
+                    calib->exp_prob_sum[(size_t) ip * N_EXPERT + x] += psum_e;
+                    calib->visit_exp_prob[(size_t) il * N_EXPERT + x] += (float) psum_e;
+                }
+            }
             begin();
             {   // gather the expert inputs: xg[r] = x[src[r]]
                 struct { int32_t n, n_rows; } a = {N_EMBD, r};
@@ -2555,7 +2605,7 @@ struct Engine::Impl {
             int n_miss = 0;
             for (int x : uniq) if (!gr.slot_of.count((int64_t) ip * N_EXPERT + x)) n_miss++;
             const int pf_chunk = getenv("INK_PF_CHUNK") ? std::max(8, atoi(getenv("INK_PF_CHUNK"))) : 16;
-            const bool do_pipe = (T >= 128 && seq_prefill && !prof && !dump && uniq.size() <= (size_t) gr.n_slots && n_miss >= 24);
+            const bool do_pipe = (T >= 128 && seq_prefill && !prof && !dump && !calib && uniq.size() <= (size_t) gr.n_slots && n_miss >= 24);
             const int cap = do_pipe ? pf_chunk : gr.n_slots;
             std::vector<int> layer_pins;
             if (do_pipe) layer_pins.reserve(uniq.size());
@@ -2585,6 +2635,46 @@ struct Engine::Impl {
                 if (do_pipe && c0 + n < uniq.size()) commit_async();
             }
             if (do_pipe) { cur_pins = std::move(layer_pins); cur_group = e.group; }
+            if (calib) {
+                end_wait();
+                const float * bh = (const float *) b_h.contents;
+                const float * by_f = (const float *) b_y.contents;
+                for (int x : uniq) {
+                    const int r0 = start[x];
+                    const int ne = (int) by[x].size();
+                    float * ex_h = &calib->exp_h_sq[((size_t) ip * N_EXPERT + x) * N_FF];
+                    double en = 0.0, en2 = 0.0;
+                    for (int j = 0; j < ne; ++j) {
+                        const int rr = r0 + j;
+                        const float w = wts[by[x][j]];
+                        const float * hr = bh + (size_t) rr * N_FF;
+                        for (int c = 0; c < N_FF; ++c) ex_h[c] += hr[c] * hr[c];
+                        const float * yr = by_f + (size_t) rr * N_EMBD;
+                        double norm2 = 0.0;
+                        for (int c = 0; c < N_EMBD; ++c) norm2 += (double) yr[c] * (double) yr[c];
+                        const double we = (double) fabsf(w) * sqrt(norm2);
+                        en  += we;
+                        en2 += we * we;
+                    }
+                    calib->exp_energy[(size_t) ip * N_EXPERT + x]    += en;
+                    calib->exp_energy_sq[(size_t) ip * N_EXPERT + x] += en2;
+                }
+                double moe_nrm = 0.0;
+                for (int t = 0; t < T; ++t) {
+                    double s2 = 0.0;
+                    for (int c = 0; c < N_EMBD; ++c) {
+                        float acc = 0.0f;
+                        for (int k = 0; k < N_USED; ++k) {
+                            const float w = wt[t * N_USED + k];
+                            if (w != 0.0f) acc += w * by_f[(size_t) rows[t * N_USED + k] * N_EMBD + c];
+                        }
+                        s2 += (double) acc * (double) acc;
+                    }
+                    moe_nrm += sqrt(s2);
+                }
+                calib->visit_moe_norm[il] += moe_nrm;
+                begin();
+            }
         }
         if (!did_reduce) {   // b_moe[t] = sum_k wt[t,k] * y[rows[t,k]]
             struct { int32_t n, k, T; } a = {N_EMBD, reduce_k, T};
@@ -2709,6 +2799,24 @@ struct Engine::Impl {
             bar();
             rmsnorm(enc, b_x, 0, &output_norm, 1, b_x, 0, N_EMBD, T, eps);
             bar();
+            if (calib) {
+                end_wait();
+                const float * ox = (const float *) b_x.contents;
+                CalibData::add_sq_rows(calib->out_in_sq.data(), ox, T, N_EMBD);
+                calib->out_in_cnt += T;
+                calib->n_tokens += (uint32_t) T;
+                if (!calib->out_cov.empty()) {
+                    for (int t = 0; t < T; ++t) {
+                        const float * xr = ox + (size_t) t * N_EMBD;
+                        for (int i = 0; i < N_EMBD; ++i) {
+                            const float xi = xr[i];
+                            float * crow = calib->out_cov.data() + (size_t) i * N_EMBD;
+                            for (int j = i; j < N_EMBD; ++j) crow[j] += xi * xr[j];
+                        }
+                    }
+                }
+                begin();
+            }
             if (want_logits) {
                 tag("lm_head");
                 if (all_logits && T > 1) {
@@ -3784,6 +3892,7 @@ int Engine::n_vocab() const { return p->n_vocab; }
 int Engine::n_vocab_pad() const { return p->n_vocab_pad; }
 int Engine::pos() const { return p->n_past; }
 void Engine::set_dump(DumpFn fn) { p->dump = std::move(fn); }
+void Engine::set_calib(CalibData * c) { p->calib = c; }
 int Engine::selftest() { return p->selftest(); }
 void Engine::report() { p->pregate_report(); }
 int Engine::autotune(const std::string & out) { return p->autotune(out); }

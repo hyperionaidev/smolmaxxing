@@ -46,4 +46,13 @@ add_executable(ink-check tools/ink_check.mm)
 target_link_libraries(ink-check PRIVATE inkling)
 target_compile_definitions(ink-check PRIVATE INK_SHADER_DIR="${INK_SHADER_DIR}")
 
+add_executable(ink-repack tools/ink_repack.mm)
+target_link_libraries(ink-repack PRIVATE inkling)
+link_llama(ink-repack)
+target_compile_definitions(ink-repack PRIVATE INK_SHADER_DIR="${INK_SHADER_DIR}")
+target_compile_options(ink-repack PRIVATE -fobjc-arc -Wall -Wno-unused-function)
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+  target_compile_options(ink-repack PRIVATE -mcpu=apple-m1)
+endif()
+
 add_executable(ioprobe tools/ioprobe.cpp)

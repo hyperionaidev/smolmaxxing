@@ -1,0 +1,1183 @@
+// ink-repack: Calibration collector, streaming low-RAM GGUF -> .inkpack v1 repacker, and section attacher.
+//
+// Usage:
+//   ink-repack calib   MODEL.gguf OUT_CALIB.bin [--max-tokens 3072] [--ctx 512] [--ub 256] FILE1 [FILE2 ...]
+//   ink-repack inspect CALIB.bin [--budget-experts 1400] [--min-ne 40] [--pre-boost 1.25] [--coda-boost 1.25]
+//   ink-repack pack    MODEL.gguf CALIB.bin OUT.inkpack [options]
+//   ink-repack attach  MODEL.inkpack TAG PAYLOAD.bin
+//
+// Never modifies the source GGUF. All heavy MoE repacking streams layer-by-layer in <250 MiB RAM.
+
+#include "engine.h"
+#include "calib_data.h"
+#include "inkpack.h"
+
+#include "ggml.h"
+#include "gguf.h"
+#include "llama.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <map>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+static double now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static bool pwrite_all(int fd, const void * buf, size_t n, uint64_t off) {
+    const uint8_t * p = (const uint8_t *) buf;
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = pwrite(fd, p + done, n - done, (off_t)(off + done));
+        if (r <= 0) return false;
+        done += (size_t) r;
+    }
+    return true;
+}
+
+static bool pread_all(int fd, void * buf, size_t n, uint64_t off) {
+    uint8_t * p = (uint8_t *) buf;
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = pread(fd, p + done, n - done, (off_t)(off + done));
+        if (r <= 0) return false;
+        done += (size_t) r;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ Shared expert allocation planner
+struct AllocConfig {
+    int   budget_experts = 1400; // total surviving experts across 24 physical layers
+    int   min_ne         = 40;   // floor per layer
+    int   max_ne         = 128;  // cap per layer
+    float pre_boost      = 1.25f;
+    float coda_boost     = 1.25f;
+    bool  fixed          = false;
+    int   ne_pre         = 64;
+    int   ne_core        = 52;
+    int   ne_coda        = 64;
+};
+
+struct LayerPlan {
+    int n_keep = 0;
+    std::vector<int> surv_orig;   // length n_keep, sorted by descending importance
+    double retained_energy = 0.0; // fraction in [0, 1]
+    double retained_prob   = 0.0;
+};
+
+static std::vector<LayerPlan> plan_experts(const ink::CalibData & cal, const AllocConfig & cfg) {
+    constexpr int NP = ink::CalibData::NP;
+    constexpr int NE = ink::CalibData::NE;
+    std::vector<std::vector<int>> order(NP, std::vector<int>(NE));
+    std::vector<std::vector<double>> score(NP, std::vector<double>(NE, 0.0));
+    std::vector<double> layer_tot(NP, 0.0);
+
+    for (int ip = 0; ip < NP; ++ip) {
+        double tot_e = 0.0, tot_p = 0.0;
+        for (int e = 0; e < NE; ++e) {
+            tot_e += cal.exp_energy[(size_t) ip * NE + e];
+            tot_p += cal.exp_prob_sum[(size_t) ip * NE + e];
+        }
+        const bool use_energy = (tot_e > 1e-9);
+        layer_tot[ip] = use_energy ? tot_e : std::max(tot_p, 1e-9);
+        for (int e = 0; e < NE; ++e) {
+            order[ip][e] = e;
+            score[ip][e] = use_energy ? cal.exp_energy[(size_t) ip * NE + e]
+                                      : cal.exp_prob_sum[(size_t) ip * NE + e];
+        }
+        std::sort(order[ip].begin(), order[ip].end(), [&](int a, int b) {
+            if (score[ip][a] != score[ip][b]) return score[ip][a] > score[ip][b];
+            return a < b;
+        });
+    }
+
+    int ne_keep[NP];
+    if (cfg.fixed) {
+        for (int ip = 0; ip < NP; ++ip) {
+            const int v = (ip < 6) ? cfg.ne_pre : (ip < 18 ? cfg.ne_core : cfg.ne_coda);
+            ne_keep[ip] = std::max(8, std::min(NE, v));
+        }
+    } else {
+        const int budget = std::max(NP * 8, std::min(NP * NE, cfg.budget_experts));
+        const int floor_n = std::min(cfg.min_ne, budget / NP);
+        int used = 0;
+        for (int ip = 0; ip < NP; ++ip) { ne_keep[ip] = floor_n; used += floor_n; }
+        while (used < budget) {
+            int best_ip = -1;
+            double best_gain = -1.0;
+            for (int ip = 0; ip < NP; ++ip) {
+                if (ne_keep[ip] >= cfg.max_ne) continue;
+                const double sens = (ip < 6) ? cfg.pre_boost : (ip < 18 ? 1.0 : cfg.coda_boost);
+                const int next_e = order[ip][ne_keep[ip]];
+                const double gain = sens * (score[ip][next_e] / layer_tot[ip]);
+                if (gain > best_gain) { best_gain = gain; best_ip = ip; }
+            }
+            if (best_ip < 0) break;
+            ne_keep[best_ip]++;
+            used++;
+        }
+    }
+
+    std::vector<LayerPlan> plans(NP);
+    for (int ip = 0; ip < NP; ++ip) {
+        plans[ip].n_keep = ne_keep[ip];
+        plans[ip].surv_orig.assign(order[ip].begin(), order[ip].begin() + ne_keep[ip]);
+        double ke = 0.0, te = 0.0, kp = 0.0, tp = 0.0;
+        for (int k = 0; k < NE; ++k) {
+            const int e = order[ip][k];
+            const double ev = cal.exp_energy[(size_t) ip * NE + e];
+            const double pv = cal.exp_prob_sum[(size_t) ip * NE + e];
+            te += ev; tp += pv;
+            if (k < ne_keep[ip]) { ke += ev; kp += pv; }
+        }
+        plans[ip].retained_energy = te > 0.0 ? ke / te : 1.0;
+        plans[ip].retained_prob   = tp > 0.0 ? kp / tp : 1.0;
+    }
+    return plans;
+}
+
+// ------------------------------------------------------------------ Subcommand 1: calib
+static std::vector<int32_t> load_tokens_from_files(const std::string & model_path,
+                                                   const std::vector<std::string> & inputs,
+                                                   int max_tokens) {
+    std::vector<int32_t> all_toks;
+    std::vector<std::string> txt_files;
+    for (const auto & p : inputs) {
+        if (p.size() >= 4 && p.substr(p.size() - 4) == ".bin") {
+            FILE * f = fopen(p.c_str(), "rb");
+            if (!f) { fprintf(stderr, "calib: cannot open %s\n", p.c_str()); continue; }
+            fseek(f, 0, SEEK_END);
+            const long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (sz >= 12) {
+                int32_t hdr[3];
+                fread(hdr, 4, 3, f);
+                // Detect golden logits header [N, n_vocab, K] vs raw int32 stream
+                if (hdr[0] > 0 && hdr[0] < 10000000 && hdr[1] > 10000 && hdr[2] >= 1 && hdr[2] <= 1024) {
+                    std::vector<int32_t> t(hdr[0]);
+                    fread(t.data(), 4, t.size(), f);
+                    all_toks.insert(all_toks.end(), t.begin(), t.end());
+                } else {
+                    fseek(f, 0, SEEK_SET);
+                    std::vector<int32_t> t(sz / 4);
+                    fread(t.data(), 4, t.size(), f);
+                    all_toks.insert(all_toks.end(), t.begin(), t.end());
+                }
+            }
+            fclose(f);
+        } else {
+            txt_files.push_back(p);
+        }
+    }
+    if (!txt_files.empty()) {
+        llama_backend_init();
+        llama_model_params mp = llama_model_default_params();
+        mp.vocab_only = true;
+        llama_model * lm = llama_model_load_from_file(model_path.c_str(), mp);
+        if (!lm) {
+            fprintf(stderr, "calib: llama_model_load_from_file(vocab_only) failed for %s\n", model_path.c_str());
+            return {};
+        }
+        const llama_vocab * vocab = llama_model_get_vocab(lm);
+        for (const auto & p : txt_files) {
+            std::ifstream f(p);
+            if (!f) { fprintf(stderr, "calib: cannot open text %s\n", p.c_str()); continue; }
+            std::stringstream ss;
+            ss << f.rdbuf();
+            const std::string text = ss.str();
+            if (text.empty()) continue;
+            // Tokenize in chunks of 64 KiB so giant files don't allocate huge temporary buffers
+            for (size_t off = 0; off < text.size() && (int) all_toks.size() < max_tokens; off += 65536) {
+                const size_t len = std::min<size_t>(65536, text.size() - off);
+                std::vector<llama_token> buf(len + 64);
+                int n = llama_tokenize(vocab, text.data() + off, (int32_t) len, buf.data(), (int32_t) buf.size(), off == 0, false);
+                if (n < 0) {
+                    buf.resize((size_t)(-n) + 16);
+                    n = llama_tokenize(vocab, text.data() + off, (int32_t) len, buf.data(), (int32_t) buf.size(), off == 0, false);
+                }
+                if (n > 0) {
+                    const int take = std::min(n, max_tokens - (int) all_toks.size());
+                    all_toks.insert(all_toks.end(), buf.begin(), buf.begin() + take);
+                }
+            }
+            if ((int) all_toks.size() >= max_tokens) break;
+        }
+        llama_model_free(lm);
+        llama_backend_free();
+    }
+    if ((int) all_toks.size() > max_tokens) all_toks.resize(max_tokens);
+    return all_toks;
+}
+
+static int cmd_calib(int argc, char ** argv) {
+    if (argc < 5) {
+        fprintf(stderr, "usage: ink-repack calib MODEL.gguf OUT_CALIB.bin [--max-tokens 3072] [--ctx 512] [--ub 256] FILE1 [FILE2 ...]\n");
+        return 1;
+    }
+    const std::string model_path = argv[2];
+    const std::string out_path   = argv[3];
+    int max_tokens = 2048;
+    int chunk_ctx  = 512;
+    int ubatch     = 256;
+    std::vector<std::string> files;
+    for (int i = 4; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--max-tokens" && i + 1 < argc) max_tokens = atoi(argv[++i]);
+        else if (a == "--ctx" && i + 1 < argc)   chunk_ctx  = atoi(argv[++i]);
+        else if (a == "--ub" && i + 1 < argc)    ubatch     = atoi(argv[++i]);
+        else files.push_back(a);
+    }
+    if (files.empty()) { fprintf(stderr, "calib: no input corpus files provided\n"); return 1; }
+
+    const double t0 = now_s();
+    auto toks = load_tokens_from_files(model_path, files, max_tokens);
+    if (toks.empty()) { fprintf(stderr, "calib: 0 tokens loaded\n"); return 1; }
+    fprintf(stderr, "calib: tokenized %zu tokens from %zu file(s) in %.2f s\n", toks.size(), files.size(), now_s() - t0);
+
+    // Ensure exact top-8 routing (no lossy pruning/capping) during calibration!
+    setenv("INK_PREFILL_CAP", "128", 1);
+    setenv("INK_PREFILL_TOPK", "0", 1);
+    setenv("INK_TOPK", "8", 1);
+    setenv("INK_TOP_P", "0", 1);
+    setenv("INK_PROB_TAU", "0", 1);
+    setenv("INK_GPU_ROUTE", "0", 1);
+
+    ink::Options o;
+    o.model      = model_path;
+    o.shader_dir = INK_SHADER_DIR;
+    o.cache_mib  = getenv("INK_CACHE_MIB") ? (size_t) atoi(getenv("INK_CACHE_MIB")) : 2560;
+    o.ubatch     = ubatch;
+    o.n_ctx      = std::max(chunk_ctx, ubatch);
+    o.io_threads = getenv("INK_IO_THREADS") ? atoi(getenv("INK_IO_THREADS")) : 12;
+    o.verbose    = true;
+
+    ink::Engine eng;
+    std::string err;
+    if (!eng.init(o, err)) { fprintf(stderr, "calib init failed: %s\n", err.c_str()); return 1; }
+
+    ink::CalibData cal;
+    cal.init(true);
+    eng.set_calib(&cal);
+
+    const double t1 = now_s();
+    for (size_t pos = 0; pos < toks.size(); pos += (size_t) chunk_ctx) {
+        const int n = (int) std::min<size_t>((size_t) chunk_ctx, toks.size() - pos);
+        if (n < 16) break;
+        eng.reset();
+        eng.eval(toks.data() + pos, n, false);
+        fprintf(stderr, "calib: processed %zu / %zu tokens (%.1f tok/s)\n",
+                pos + n, toks.size(), (pos + n) / std::max(1e-6, now_s() - t1));
+    }
+    eng.set_calib(nullptr);
+
+    if (!cal.save(out_path)) { fprintf(stderr, "calib: failed to save %s\n", out_path.c_str()); return 1; }
+    fprintf(stderr, "calib: saved %s (%u tokens) in %.2f s total\n", out_path.c_str(), cal.n_tokens, now_s() - t0);
+    return 0;
+}
+
+// ------------------------------------------------------------------ Subcommand 2: inspect
+static int cmd_inspect(int argc, char ** argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: ink-repack inspect CALIB.bin [--budget-experts 1400] [--min-ne 40] [--pre-boost 1.25] [--coda-boost 1.25]\n");
+        return 1;
+    }
+    ink::CalibData cal;
+    if (!cal.load(argv[2])) { fprintf(stderr, "inspect: cannot load %s\n", argv[2]); return 1; }
+    AllocConfig cfg;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--budget-experts" && i + 1 < argc) cfg.budget_experts = atoi(argv[++i]);
+        else if (a == "--min-ne" && i + 1 < argc)    cfg.min_ne         = atoi(argv[++i]);
+        else if (a == "--pre-boost" && i + 1 < argc) cfg.pre_boost      = (float) atof(argv[++i]);
+        else if (a == "--coda-boost" && i + 1 < argc) cfg.coda_boost    = (float) atof(argv[++i]);
+    }
+    auto plans = plan_experts(cal, cfg);
+    printf("Calibration: %u tokens | Target budget: %d experts (min=%d, pre_boost=%.2f, coda_boost=%.2f)\n",
+           cal.n_tokens, cfg.budget_experts, cfg.min_ne, cfg.pre_boost, cfg.coda_boost);
+    printf("Layer | Region  | N_keep | RetEnergy | RetProb | FFN_AWQ_max/min | Top32_E | Top64_E | Top96_E\n");
+    int tot_keep = 0;
+    double sum_re = 0.0;
+    for (int ip = 0; ip < ink::CalibData::NP; ++ip) {
+        const char * reg = ip < 6 ? "Prelude" : (ip < 18 ? "Core   " : "Coda   ");
+        tot_keep += plans[ip].n_keep;
+        sum_re += plans[ip].retained_energy;
+        // AWQ outlier ratio for ffn_in
+        double rmin = 1e30, rmax = 0.0;
+        const double inv_c = 1.0 / std::max<uint64_t>(1, cal.ffn_in_cnt[ip]);
+        for (int c = 0; c < ink::CalibData::D; ++c) {
+            const double rms = sqrt(cal.ffn_in_sq[(size_t) ip * ink::CalibData::D + c] * inv_c);
+            if (rms > 1e-8) { rmin = std::min(rmin, rms); rmax = std::max(rmax, rms); }
+        }
+        // Cumulative energy at 32, 64, 96
+        std::vector<double> ev(128);
+        double te = 0.0;
+        for (int e = 0; e < 128; ++e) { ev[e] = cal.exp_energy[(size_t) ip * 128 + e]; te += ev[e]; }
+        std::sort(ev.rbegin(), ev.rend());
+        auto topk_pct = [&](int k) {
+            double s = 0.0; for (int i = 0; i < k; ++i) s += ev[i];
+            return te > 0.0 ? 100.0 * s / te : 0.0;
+        };
+        printf("  L%02d | %s | %6d |   %6.2f%% | %6.2f%% | %15.1f | %6.1f%% | %6.1f%% | %6.1f%%\n",
+               ip, reg, plans[ip].n_keep, 100.0 * plans[ip].retained_energy, 100.0 * plans[ip].retained_prob,
+               rmax / std::max(rmin, 1e-8), topk_pct(32), topk_pct(64), topk_pct(96));
+    }
+    printf("Total surviving experts: %d / 3072 (%.1f%%), mean retained energy: %.2f%%\n",
+           tot_keep, 100.0 * tot_keep / 3072.0, 100.0 * sum_re / 24.0);
+    printf("\nPer-visit MoE/Input L2 norm ratio (48 visits):\n");
+    for (int il = 0; il < 48; ++il) {
+        const double rat = cal.visit_in_norm[il] > 0.0 ? cal.visit_moe_norm[il] / cal.visit_in_norm[il] : 0.0;
+        printf("  v%02d:%.3f%s", il, rat, ((il + 1) % 8 == 0) ? "\n" : "");
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------ AWQ + imatrix helpers
+static std::vector<float> compute_awq_scales(const double * act_sq, uint64_t cnt, int D, float alpha) {
+    std::vector<float> s(D, 1.0f);
+    if (alpha <= 0.0f || cnt == 0) return s;
+    std::vector<double> rms(D);
+    double log_sum = 0.0;
+    for (int j = 0; j < D; ++j) {
+        rms[j] = sqrt(std::max(0.0, act_sq[j] / (double) cnt)) + 1e-6;
+        log_sum += log(rms[j]);
+    }
+    const double gmean = exp(log_sum / (double) D);
+    for (int j = 0; j < D; ++j) {
+        double v = pow(rms[j] / gmean, (double) alpha);
+        if (v < 0.25) v = 0.25;
+        if (v > 4.0)  v = 4.0;
+        s[j] = (float) v;
+    }
+    return s;
+}
+
+static std::vector<float> compute_imatrix(const double * act_sq, uint64_t cnt, const std::vector<float> * awq_s, int D) {
+    std::vector<float> im(D, 1.0f);
+    if (cnt == 0) return im;
+    double mean = 0.0;
+    for (int j = 0; j < D; ++j) {
+        const double sj = awq_s ? (double)(*awq_s)[j] : 1.0;
+        const double v = act_sq[j] / (sj * sj * (double) cnt);
+        im[j] = (float) v;
+        mean += v;
+    }
+    mean /= (double) D;
+    if (mean <= 1e-12) { std::fill(im.begin(), im.end(), 1.0f); return im; }
+    for (int j = 0; j < D; ++j) im[j] = std::max(1e-4f, (float)(im[j] / mean));
+    return im;
+}
+
+static void dequant_tensor_f32(int fd, uint64_t foff, size_t src_bytes, ggml_type src_t, int64_t ne, std::vector<float> & out) {
+    out.resize((size_t) ne);
+    std::vector<uint8_t> raw(src_bytes);
+    if (!pread_all(fd, raw.data(), src_bytes, foff)) { fprintf(stderr, "pack: pread failed\n"); abort(); }
+    if (src_t == GGML_TYPE_F32) {
+        memcpy(out.data(), raw.data(), (size_t) ne * 4);
+    } else if (src_t == GGML_TYPE_BF16) {
+        const uint16_t * p = (const uint16_t *) raw.data();
+        for (int64_t i = 0; i < ne; ++i) { uint32_t u = (uint32_t) p[i] << 16; memcpy(&out[i], &u, 4); }
+    } else if (src_t == GGML_TYPE_F16) {
+        const uint16_t * p = (const uint16_t *) raw.data();
+        for (int64_t i = 0; i < ne; ++i) out[i] = ggml_fp16_to_fp32(p[i]);
+    } else {
+        const auto * tr = ggml_get_type_traits(src_t);
+        if (!tr || !tr->to_float) { fprintf(stderr, "pack: no to_float for type %d\n", (int) src_t); abort(); }
+        tr->to_float(raw.data(), out.data(), ne);
+    }
+}
+
+static void scale_cols(std::vector<float> & w, int64_t nrows, int64_t ncols, const std::vector<float> & s) {
+    for (int64_t r = 0; r < nrows; ++r) {
+        float * row = w.data() + (size_t) r * ncols;
+        for (int64_t c = 0; c < ncols; ++c) row[c] *= s[c];
+    }
+}
+
+static void quantize_matrix_mt(ggml_type dst_t, const float * src, uint8_t * dst, int64_t nrows, int64_t ncols,
+                               const float * imatrix, int n_threads) {
+    if (dst_t == GGML_TYPE_F32) {
+        memcpy(dst, src, (size_t) nrows * ncols * 4);
+        return;
+    }
+    if (dst_t == GGML_TYPE_F16) {
+        uint16_t * d16 = (uint16_t *) dst;
+        const size_t n = (size_t) nrows * ncols;
+        for (size_t i = 0; i < n; ++i) d16[i] = ggml_fp32_to_fp16(src[i]);
+        return;
+    }
+    const size_t row_bytes = ggml_row_size(dst_t, ncols);
+    if (n_threads <= 1 || nrows < 512) {
+        ggml_quantize_chunk(dst_t, src, dst, 0, nrows, ncols, imatrix);
+        return;
+    }
+    std::vector<std::thread> th;
+    const int64_t chunk = (nrows + n_threads - 1) / n_threads;
+    for (int t = 0; t < n_threads; ++t) {
+        const int64_t r0 = t * chunk;
+        const int64_t r1 = std::min(nrows, r0 + chunk);
+        if (r0 >= r1) break;
+        th.emplace_back([=]() {
+            ggml_quantize_chunk(dst_t, src + (size_t) r0 * ncols, dst + (size_t) r0 * row_bytes, 0, r1 - r0, ncols, imatrix);
+        });
+    }
+    for (auto & x : th) x.join();
+}
+
+static inkpack::MoeDtype parse_moe_dtype(const std::string & s, int ip) {
+    if (s == "q2l64")  return inkpack::DTYPE_Q2L64;
+    if (s == "q2l128") return inkpack::DTYPE_Q2L128;
+    if (s == "mixed")  return (ip < 6 || ip >= 18) ? inkpack::DTYPE_Q2L64 : inkpack::DTYPE_Q2L128;
+    fprintf(stderr, "pack: unknown moe dtype '%s'\n", s.c_str());
+    exit(1);
+}
+
+static ggml_type parse_dense_dtype(const std::string & s) {
+    if (s == "q4_k" || s == "q4k") return GGML_TYPE_Q4_K;
+    if (s == "q4_0" || s == "q4")  return GGML_TYPE_Q4_0;
+    if (s == "q3_k" || s == "q3k") return GGML_TYPE_Q3_K;
+    if (s == "q8_0" || s == "q8")  return GGML_TYPE_Q8_0;
+    if (s == "f16")                return GGML_TYPE_F16;
+    fprintf(stderr, "pack: unknown dense dtype '%s'\n", s.c_str());
+    exit(1);
+}
+
+// Quantize one row of floats to INK_Q2L64 or INK_Q2L128
+static void quantize_q2l_row(inkpack::MoeDtype dt, const float * row, const float * imp, int ncols, uint8_t * dst) {
+    if (dt == inkpack::DTYPE_Q2L64) {
+        auto * out = (inkpack::blk_q2l64 *) dst;
+        const int nb = ncols / 64;
+        uint8_t q[64];
+        for (int b = 0; b < nb; ++b) {
+            float d, m;
+            inkpack::quantize_q2l_block<64>(row + b * 64, imp ? imp + b * 64 : nullptr, d, m, q);
+            out[b].d = inkpack::f32_to_fp16_bits(d);
+            out[b].m = inkpack::f32_to_fp16_bits(m);
+            inkpack::pack_qs64(q, out[b].qs);
+        }
+    } else {
+        auto * out = (inkpack::blk_q2l128 *) dst;
+        const int nb = ncols / 128;
+        uint8_t q[128];
+        for (int b = 0; b < nb; ++b) {
+            float d, m;
+            inkpack::quantize_q2l_block<128>(row + b * 128, imp ? imp + b * 128 : nullptr, d, m, q);
+            out[b].d = inkpack::f32_to_fp16_bits(d);
+            out[b].m = inkpack::f32_to_fp16_bits(m);
+            inkpack::pack_qs64(q,      out[b].qs);
+            inkpack::pack_qs64(q + 64, out[b].qs + 16);
+        }
+    }
+}
+
+// Exact fast-path conversion of one ggml Q2_0 expert down matrix [1152 x 2304] -> INK_Q2L64
+#pragma pack(push, 1)
+struct ggml_blk_q2_0_raw { uint16_t d; uint8_t qs[16]; };
+#pragma pack(pop)
+static_assert(sizeof(ggml_blk_q2_0_raw) == 18, "ggml Q2_0 block size");
+
+static void convert_q2_0_expert_to_q2l64(const uint8_t * src, int nrows, int ncols, float dn_scale, uint8_t * dst) {
+    const int nb = ncols / 64;
+    const size_t src_row = (size_t) nb * sizeof(ggml_blk_q2_0_raw);
+    const size_t dst_row = (size_t) nb * sizeof(inkpack::blk_q2l64);
+    for (int r = 0; r < nrows; ++r) {
+        const auto * s = (const ggml_blk_q2_0_raw *)(src + (size_t) r * src_row);
+        auto * d = (inkpack::blk_q2l64 *)(dst + (size_t) r * dst_row);
+        for (int b = 0; b < nb; ++b) {
+            inkpack::convert_q2_0_to_q2l64_exact(s[b].d, s[b].qs, dn_scale, d[b]);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Subcommand 3: pack
+static int cmd_pack(int argc, char ** argv) {
+    if (argc < 5) {
+        fprintf(stderr,
+            "usage: ink-repack pack MODEL.gguf CALIB.bin OUT.inkpack [options]\n"
+            "  --budget-experts N       (default 1400)\n"
+            "  --min-ne N               (default 40)\n"
+            "  --pre-boost F            (default 1.25)\n"
+            "  --coda-boost F           (default 1.25)\n"
+            "  --fixed-ne PRE CORE CODA (override greedy allocation)\n"
+            "  --gu-dtype q2l64|q2l128|mixed  (default q2l128)\n"
+            "  --dn-dtype q2l64|q2l128|mixed  (default q2l64)\n"
+            "  --awq-alpha F            (default 0.50; 0 disables AWQ)\n"
+            "  --attn-dtype q4_k|q4_0   (default q4_k)\n"
+            "  --core-attn-dtype q4_k|q3_k|q4_0 (default q4_k)\n"
+            "  --router-dtype q8_0|f16  (default q8_0)\n"
+            "  --lm-dtype q3_k|q4_k|q4_0 (default q3_k)\n"
+            "  --fuse-qgr 1|0           (default 1)\n"
+            "  --threads N              (default 4)\n");
+        return 1;
+    }
+    const std::string gguf_path  = argv[2];
+    const std::string calib_path = argv[3];
+    const std::string out_path   = argv[4];
+
+    AllocConfig alloc;
+    std::string gu_dt_str = "q2l128";
+    std::string dn_dt_str = "q2l64";
+    std::string attn_dt_str = "q4_k";
+    std::string core_attn_dt_str = "q4_k";
+    std::string router_dt_str = "q8_0";
+    std::string lm_dt_str = "q3_k";
+    float awq_alpha = 0.50f;
+    bool fuse_qgr = true;
+    int n_threads = 4;
+
+    for (int i = 5; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--budget-experts" && i + 1 < argc) alloc.budget_experts = atoi(argv[++i]);
+        else if (a == "--min-ne" && i + 1 < argc)    alloc.min_ne         = atoi(argv[++i]);
+        else if (a == "--pre-boost" && i + 1 < argc) alloc.pre_boost      = (float) atof(argv[++i]);
+        else if (a == "--coda-boost" && i + 1 < argc) alloc.coda_boost    = (float) atof(argv[++i]);
+        else if (a == "--fixed-ne" && i + 3 < argc) {
+            alloc.fixed = true;
+            alloc.ne_pre  = atoi(argv[++i]);
+            alloc.ne_core = atoi(argv[++i]);
+            alloc.ne_coda = atoi(argv[++i]);
+        }
+        else if (a == "--gu-dtype" && i + 1 < argc)        gu_dt_str        = argv[++i];
+        else if (a == "--dn-dtype" && i + 1 < argc)        dn_dt_str        = argv[++i];
+        else if (a == "--awq-alpha" && i + 1 < argc)       awq_alpha        = (float) atof(argv[++i]);
+        else if (a == "--attn-dtype" && i + 1 < argc)      attn_dt_str      = argv[++i];
+        else if (a == "--core-attn-dtype" && i + 1 < argc) core_attn_dt_str = argv[++i];
+        else if (a == "--router-dtype" && i + 1 < argc)    router_dt_str    = argv[++i];
+        else if (a == "--lm-dtype" && i + 1 < argc)        lm_dt_str        = argv[++i];
+        else if (a == "--fuse-qgr" && i + 1 < argc)        fuse_qgr         = atoi(argv[++i]) != 0;
+        else if (a == "--threads" && i + 1 < argc)         n_threads        = std::max(1, atoi(argv[++i]));
+        else { fprintf(stderr, "pack: unknown option %s\n", a.c_str()); return 1; }
+    }
+
+    const double t0 = now_s();
+    ink::CalibData cal;
+    if (!cal.load(calib_path)) { fprintf(stderr, "pack: cannot load calib %s\n", calib_path.c_str()); return 1; }
+    auto plans = plan_experts(cal, alloc);
+
+    ggml_context * meta = nullptr;
+    gguf_init_params gp = {true, &meta};
+    gguf_context * g = gguf_init_from_file(gguf_path.c_str(), gp);
+    if (!g) { fprintf(stderr, "pack: cannot read GGUF %s\n", gguf_path.c_str()); return 1; }
+
+    auto u32 = [&](const char * k) { const int64_t i = gguf_find_key(g, k); return i < 0 ? 0u : gguf_get_val_u32(g, i); };
+    auto f32 = [&](const char * k) { const int64_t i = gguf_find_key(g, k); return i < 0 ? 0.0f : gguf_get_val_f32(g, i); };
+
+    inkpack::InkPackHeader hdr = {};
+    hdr.magic        = inkpack::MAGIC;
+    hdr.version      = inkpack::VERSION;
+    hdr.header_bytes = sizeof(inkpack::InkPackHeader);
+    hdr.flags        = (awq_alpha > 0.0f ? 1u : 0u) | (fuse_qgr ? 2u : 0u) | 4u;
+    hdr.n_embd       = u32("inkling2_loop.embedding_length");
+    hdr.n_ff         = 1152;
+    hdr.n_head       = 24;
+    hdr.n_head_kv    = 8;
+    hdr.head_dim     = 128;
+    hdr.n_phys       = u32("inkling2_loop.block_count");
+    hdr.core_start   = u32("inkling2_loop.loop.start");
+    hdr.core_end     = u32("inkling2_loop.loop.end");
+    hdr.n_passes     = u32("inkling2_loop.loop.count");
+    hdr.n_used       = 8;
+    hdr.n_vocab_pad  = u32("inkling2_loop.vocab_size");
+    hdr.n_vocab      = u32("inkling2_loop.vocab_size_unpadded");
+    hdr.log_floor    = u32("inkling2_loop.attention.log_scale_floor");
+    hdr.rel_extent   = u32("inkling2_loop.attention.relative_extent");
+    hdr.eps          = f32("inkling2_loop.attention.layer_norm_rms_epsilon");
+    hdr.qk_clip      = f32("inkling2_loop.attention.qk_clip");
+    hdr.rel_clip     = f32("inkling2_loop.attention.relative_clip");
+    hdr.log_alpha    = f32("inkling2_loop.attention.log_scale_alpha");
+    hdr.situ_beta    = f32("inkling2_loop.activation.situ_beta");
+    hdr.situ_lambda  = f32("inkling2_loop.activation.situ_linear_beta");
+    hdr.w_scale      = f32("inkling2_loop.expert_weights_scale");
+    hdr.softcap      = f32("inkling2_loop.final_logit_softcapping");
+
+    bool swa[24] = {};
+    {
+        const bool * pat = (const bool *) gguf_get_arr_data(g, gguf_find_key(g, "inkling2_loop.attention.sliding_window_pattern"));
+        for (int il = 0; il < 24; ++il) {
+            swa[il] = pat[il];
+            if (swa[il]) hdr.swa_mask |= (1u << il);
+            const bool is_core = (il >= (int) hdr.core_start && il < (int) hdr.core_end);
+            if (fuse_qgr && swa[il] && !is_core) hdr.qgr_has_kv_mask |= (1u << il);
+        }
+    }
+
+    const uint64_t data_off = gguf_get_data_offset(g);
+    struct SrcTensor {
+        ggml_type type;
+        int64_t ne[4];
+        uint64_t foff;
+        size_t nbytes;
+    };
+    std::map<std::string, SrcTensor> src_map;
+    for (ggml_tensor * t = ggml_get_first_tensor(meta); t; t = ggml_get_next_tensor(meta, t)) {
+        SrcTensor st;
+        st.type   = t->type;
+        for (int d = 0; d < 4; ++d) st.ne[d] = t->ne[d];
+        st.foff   = data_off + gguf_get_tensor_offset(g, gguf_find_tensor(g, t->name));
+        st.nbytes = ggml_nbytes(t);
+        src_map[t->name] = st;
+    }
+
+    int fd_in = open(gguf_path.c_str(), O_RDONLY);
+    if (fd_in < 0) { fprintf(stderr, "pack: cannot open %s\n", gguf_path.c_str()); return 1; }
+    fcntl(fd_in, F_NOCACHE, 1);
+
+    int fd_out = open(out_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd_out < 0) { fprintf(stderr, "pack: cannot create %s\n", out_path.c_str()); close(fd_in); return 1; }
+
+    // Pre-compute AWQ scales per layer & output
+    std::vector<std::vector<float>> awq_q(24), awq_k(24), awq_v(24), awq_f(24);
+    for (int ip = 0; ip < 24; ++ip) {
+        awq_q[ip] = compute_awq_scales(&cal.attn_q_sq[(size_t) ip * 2304], cal.attn_q_cnt[ip], 2304, awq_alpha);
+        awq_k[ip] = swa[ip] ? awq_q[ip] : compute_awq_scales(&cal.attn_k_sq[(size_t) ip * 2304], cal.attn_k_cnt[ip], 2304, awq_alpha);
+        awq_v[ip] = swa[ip] ? awq_q[ip] : compute_awq_scales(&cal.attn_v_sq[(size_t) ip * 2304], cal.attn_v_cnt[ip], 2304, awq_alpha);
+        awq_f[ip] = compute_awq_scales(&cal.ffn_in_sq[(size_t) ip * 2304], cal.ffn_in_cnt[ip], 2304, awq_alpha);
+    }
+    auto awq_o = compute_awq_scales(cal.out_in_sq.data(), cal.out_in_cnt, 2304, awq_alpha);
+
+    const ggml_type attn_dt      = parse_dense_dtype(attn_dt_str);
+    const ggml_type core_attn_dt = parse_dense_dtype(core_attn_dt_str);
+    const ggml_type router_dt    = parse_dense_dtype(router_dt_str);
+    const ggml_type lm_dt        = parse_dense_dtype(lm_dt_str);
+
+    // -------------------------------------------------------------- Region 1: RESIDENT_DENSE
+    // Reserve space for: Header (4096) + TensorDir (up to 768 * 120 = 92160) + SecDir (64 * 24 = 1536) -> aligned to 16 KiB = 114688 (7 pages)
+    static constexpr uint64_t DIR_RESERVED_END = 7u * inkpack::PAGE_ALIGN; // 114,688 B (fits 896 tensors + 64 sections!)
+    hdr.tensor_dir_off = sizeof(inkpack::InkPackHeader);
+    hdr.res_off        = DIR_RESERVED_END;
+
+    std::vector<inkpack::TensorEntry> tdir;
+    uint64_t res_cursor = 0;
+
+    auto emit_res = [&](const std::string & name, ggml_type dt, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+                        const void * data, size_t nbytes) {
+        res_cursor = inkpack::align_up(res_cursor, inkpack::TENSOR_ALIGN);
+        inkpack::TensorEntry te = {};
+        strncpy(te.name, name.c_str(), sizeof(te.name) - 1);
+        te.ggml_type = (uint32_t) dt;
+        te.ne[0] = ne0; te.ne[1] = ne1; te.ne[2] = ne2; te.ne[3] = ne3;
+        te.ndim = (ne3 > 1) ? 4 : ((ne2 > 1) ? 3 : ((ne1 > 1) ? 2 : 1));
+        te.off = res_cursor;
+        te.nbytes = nbytes;
+        if (!pwrite_all(fd_out, data, nbytes, hdr.res_off + res_cursor)) {
+            fprintf(stderr, "pack: write failed for %s\n", name.c_str()); abort();
+        }
+        res_cursor += nbytes;
+        tdir.push_back(te);
+    };
+
+    auto load_f32_scaled = [&](const std::string & name, const std::vector<float> * col_scale,
+                               bool inv_1d, int64_t & ne0, int64_t & ne1) -> std::vector<float> {
+        auto it = src_map.find(name);
+        if (it == src_map.end()) { fprintf(stderr, "pack: missing %s\n", name.c_str()); abort(); }
+        const SrcTensor & st = it->second;
+        ne0 = st.ne[0]; ne1 = st.ne[1];
+        std::vector<float> w;
+        dequant_tensor_f32(fd_in, st.foff, st.nbytes, st.type, ne0 * ne1 * st.ne[2] * st.ne[3], w);
+        if (col_scale) {
+            if (inv_1d) {
+                for (int64_t j = 0; j < ne0; ++j) w[j] /= (*col_scale)[j];
+            } else {
+                scale_cols(w, ne1, ne0, *col_scale);
+            }
+        }
+        return w;
+    };
+
+    auto emit_quant_mat = [&](const std::string & name, ggml_type dst_t, const std::vector<float> & w,
+                              int64_t ne0, int64_t ne1, const std::vector<float> * imat) {
+        const size_t nbytes = (dst_t == GGML_TYPE_F32) ? (size_t) ne0 * ne1 * 4
+                            : (dst_t == GGML_TYPE_F16) ? (size_t) ne0 * ne1 * 2
+                            : ggml_row_size(dst_t, ne0) * (size_t) ne1;
+        std::vector<uint8_t> buf(nbytes);
+        quantize_matrix_mt(dst_t, w.data(), buf.data(), ne1, ne0, imat ? imat->data() : nullptr, n_threads);
+        emit_res(name, dst_t, ne0, ne1, 1, 1, buf.data(), nbytes);
+    };
+
+    fprintf(stderr, "pack: encoding RESIDENT_DENSE (awq_alpha=%.2f, attn=%s, core_attn=%s, router=%s, fuse_qgr=%d)...\n",
+            awq_alpha, attn_dt_str.c_str(), core_attn_dt_str.c_str(), router_dt_str.c_str(), (int) fuse_qgr);
+
+    // Non-block norms & output_res_query
+    {
+        int64_t ne0, ne1;
+        auto tn = load_f32_scaled("token_embd_norm.weight", nullptr, false, ne0, ne1);
+        emit_res("token_embd_norm.weight", GGML_TYPE_F32, ne0, ne1, 1, 1, tn.data(), tn.size() * 4);
+        auto on = load_f32_scaled("output_norm.weight", &awq_o, true, ne0, ne1);
+        emit_res("output_norm.weight", GGML_TYPE_F32, ne0, ne1, 1, 1, on.data(), on.size() * 4);
+        auto oq = load_f32_scaled("output_res_query.weight", nullptr, false, ne0, ne1);
+        emit_res("output_res_query.weight", GGML_TYPE_F32, ne0, ne1, 1, 1, oq.data(), oq.size() * 4);
+    }
+
+    auto bn = [](int il, const std::string & s) { return "blk." + std::to_string(il) + "." + s; };
+    const char * ctrl_names[4] = {"q", "k", "v", "ffn"};
+
+    for (int il = 0; il < 24; ++il) {
+        const bool is_core = (il >= (int) hdr.core_start && il < (int) hdr.core_end);
+        const ggml_type l_attn_dt = is_core ? core_attn_dt : attn_dt;
+        auto im_q = compute_imatrix(&cal.attn_q_sq[(size_t) il * 2304], cal.attn_q_cnt[il], &awq_q[il], 2304);
+        auto im_k = swa[il] ? im_q : compute_imatrix(&cal.attn_k_sq[(size_t) il * 2304], cal.attn_k_cnt[il], &awq_k[il], 2304);
+        auto im_v = swa[il] ? im_q : compute_imatrix(&cal.attn_v_sq[(size_t) il * 2304], cal.attn_v_cnt[il], &awq_v[il], 2304);
+        auto im_o = compute_imatrix(&cal.attn_o_sq[(size_t) il * 3072], cal.attn_o_cnt[il], nullptr, 3072);
+        auto im_f = compute_imatrix(&cal.ffn_in_sq[(size_t) il * 2304], cal.ffn_in_cnt[il], &awq_f[il], 2304);
+
+        int64_t ne0, ne1;
+        // Attention norms (AWQ 1/s folded!)
+        if (swa[il]) {
+            auto w = load_f32_scaled(bn(il, "attn_norm.weight"), &awq_q[il], true, ne0, ne1);
+            emit_res(bn(il, "attn_norm.weight"), GGML_TYPE_F32, ne0, ne1, 1, 1, w.data(), w.size() * 4);
+        } else {
+            auto wq = load_f32_scaled(bn(il, "attn_q_inp_norm.weight"), &awq_q[il], true, ne0, ne1);
+            emit_res(bn(il, "attn_q_inp_norm.weight"), GGML_TYPE_F32, ne0, ne1, 1, 1, wq.data(), wq.size() * 4);
+            auto wk = load_f32_scaled(bn(il, "attn_k_inp_norm.weight"), &awq_k[il], true, ne0, ne1);
+            emit_res(bn(il, "attn_k_inp_norm.weight"), GGML_TYPE_F32, ne0, ne1, 1, 1, wk.data(), wk.size() * 4);
+            auto wv = load_f32_scaled(bn(il, "attn_v_inp_norm.weight"), &awq_v[il], true, ne0, ne1);
+            emit_res(bn(il, "attn_v_inp_norm.weight"), GGML_TYPE_F32, ne0, ne1, 1, 1, wv.data(), wv.size() * 4);
+        }
+
+        // Q/Gate/Rel (+ optional K/V fused into attn_qgr!)
+        auto wq    = load_f32_scaled(bn(il, "attn_q.weight"),    &awq_q[il], false, ne0, ne1);
+        auto wgate = load_f32_scaled(bn(il, "attn_gate.weight"), &awq_q[il], false, ne0, ne1);
+        auto wrel  = load_f32_scaled(bn(il, "attn_rel.weight"),  &awq_q[il], false, ne0, ne1);
+        auto wk    = load_f32_scaled(bn(il, "attn_k.weight"),    &awq_k[il], false, ne0, ne1);
+        auto wv    = load_f32_scaled(bn(il, "attn_v.weight"),    &awq_v[il], false, ne0, ne1);
+
+        if (fuse_qgr) {
+            const bool has_kv = (hdr.qgr_has_kv_mask & (1u << il)) != 0;
+            const int64_t rows = has_kv ? (3072 + 3072 + 384 + 1024 + 1024) : (3072 + 3072 + 384);
+            std::vector<float> qgr;
+            qgr.reserve((size_t) rows * 2304);
+            qgr.insert(qgr.end(), wq.begin(), wq.end());
+            qgr.insert(qgr.end(), wgate.begin(), wgate.end());
+            qgr.insert(qgr.end(), wrel.begin(), wrel.end());
+            if (has_kv) {
+                qgr.insert(qgr.end(), wk.begin(), wk.end());
+                qgr.insert(qgr.end(), wv.begin(), wv.end());
+            }
+            emit_quant_mat(bn(il, "attn_qgr.weight"), l_attn_dt, qgr, 2304, rows, &im_q);
+            if (!has_kv) {
+                emit_quant_mat(bn(il, "attn_k.weight"), l_attn_dt, wk, 2304, 1024, &im_k);
+                emit_quant_mat(bn(il, "attn_v.weight"), l_attn_dt, wv, 2304, 1024, &im_v);
+            }
+        } else {
+            emit_quant_mat(bn(il, "attn_q.weight"),    l_attn_dt, wq,    2304, 3072, &im_q);
+            emit_quant_mat(bn(il, "attn_gate.weight"), l_attn_dt, wgate, 2304, 3072, &im_q);
+            emit_quant_mat(bn(il, "attn_rel.weight"),  l_attn_dt, wrel,  2304, 384,  &im_q);
+            emit_quant_mat(bn(il, "attn_k.weight"),    l_attn_dt, wk,    2304, 1024, &im_k);
+            emit_quant_mat(bn(il, "attn_v.weight"),    l_attn_dt, wv,    2304, 1024, &im_v);
+        }
+
+        // attn_output (3072 -> 2304) with imatrix
+        auto wo = load_f32_scaled(bn(il, "attn_output.weight"), nullptr, false, ne0, ne1);
+        emit_quant_mat(bn(il, "attn_output.weight"), l_attn_dt, wo, ne0, ne1, &im_o);
+
+        // Small AWQ-scaled projections (F16)
+        auto sp = load_f32_scaled(bn(il, "attn_sink_proj.weight"), &awq_q[il], false, ne0, ne1);
+        emit_quant_mat(bn(il, "attn_sink_proj.weight"), GGML_TYPE_F16, sp, ne0, ne1, nullptr);
+        if (!swa[il]) {
+            auto kcp = load_f32_scaled(bn(il, "attn_k_conv_proj.weight"), &awq_k[il], false, ne0, ne1);
+            emit_quant_mat(bn(il, "attn_k_conv_proj.weight"), GGML_TYPE_F16, kcp, ne0, ne1, nullptr);
+            auto vcp = load_f32_scaled(bn(il, "attn_v_conv_proj.weight"), &awq_v[il], false, ne0, ne1);
+            emit_quant_mat(bn(il, "attn_v_conv_proj.weight"), GGML_TYPE_F16, vcp, ne0, ne1, nullptr);
+        }
+
+        // Clips, convs, biases, queries (F32)
+        const char * f32_names[] = {
+            "attn_q_clip.weight", "attn_rel_bias.weight", "attn_rel_clip.weight",
+            "attn_k_conv.weight", "attn_v_conv.weight", "attn_post_conv.weight",
+            "ffn_post_conv.weight", "ffn_res_query.weight"
+        };
+        for (const char * fn : f32_names) {
+            auto w = load_f32_scaled(bn(il, fn), nullptr, false, ne0, ne1);
+            const auto & st = src_map[bn(il, fn)];
+            emit_res(bn(il, fn), GGML_TYPE_F32, st.ne[0], st.ne[1], st.ne[2], st.ne[3], w.data(), w.size() * 4);
+        }
+        if (il > 0) {
+            auto w = load_f32_scaled(bn(il, "attn_res_query.weight"), nullptr, false, ne0, ne1);
+            const auto & st = src_map[bn(il, "attn_res_query.weight")];
+            emit_res(bn(il, "attn_res_query.weight"), GGML_TYPE_F32, st.ne[0], st.ne[1], st.ne[2], st.ne[3], w.data(), w.size() * 4);
+        }
+
+        // FFN norm (AWQ 1/s folded!)
+        {
+            auto w = load_f32_scaled(bn(il, "ffn_norm.weight"), &awq_f[il], true, ne0, ne1);
+            emit_res(bn(il, "ffn_norm.weight"), GGML_TYPE_F32, ne0, ne1, 1, 1, w.data(), w.size() * 4);
+        }
+
+        // Remapped router (surviving experts [0..N_e-1], AWQ-scaled!) + remapped probs_b
+        {
+            const auto & pl = plans[il];
+            auto full_r = load_f32_scaled(bn(il, "ffn_gate_inp.weight"), &awq_f[il], false, ne0, ne1);
+            std::vector<float> pruned_r((size_t) pl.n_keep * 2304);
+            for (int k = 0; k < pl.n_keep; ++k) {
+                memcpy(pruned_r.data() + (size_t) k * 2304, full_r.data() + (size_t) pl.surv_orig[k] * 2304, 2304 * 4);
+            }
+            emit_quant_mat(bn(il, "ffn_gate_inp.weight"), router_dt, pruned_r, 2304, pl.n_keep, &im_f);
+
+            std::vector<float> pruned_b(pl.n_keep, 0.0f);
+            if (src_map.count(bn(il, "exp_probs_b.bias"))) {
+                auto full_b = load_f32_scaled(bn(il, "exp_probs_b.bias"), nullptr, false, ne0, ne1);
+                for (int k = 0; k < pl.n_keep; ++k) pruned_b[k] = full_b[pl.surv_orig[k]];
+            }
+            emit_res(bn(il, "exp_probs_b.bias"), GGML_TYPE_F32, pl.n_keep, 1, 1, 1, pruned_b.data(), pruned_b.size() * 4);
+        }
+
+        // Loop controls (Core layers: Q8_0 for ctrl_down/gain/forget, F32 for msg_query)
+        if (is_core) {
+            auto mq = load_f32_scaled(bn(il, "loop_msg_query.weight"), nullptr, false, ne0, ne1);
+            const auto & st = src_map[bn(il, "loop_msg_query.weight")];
+            emit_res(bn(il, "loop_msg_query.weight"), GGML_TYPE_F32, st.ne[0], st.ne[1], st.ne[2], st.ne[3], mq.data(), mq.size() * 4);
+            for (int c = 0; c < 4; ++c) {
+                const std::string pfx = std::string("loop_") + ctrl_names[c] + "_ctrl_";
+                for (const char * sub : {"down.weight", "gain.weight", "forget.weight"}) {
+                    auto w = load_f32_scaled(bn(il, pfx + sub), nullptr, false, ne0, ne1);
+                    emit_quant_mat(bn(il, pfx + sub), GGML_TYPE_Q8_0, w, ne0, ne1, nullptr);
+                }
+            }
+        }
+    }
+    hdr.res_size = inkpack::align_up(res_cursor, inkpack::PAGE_ALIGN);
+    fprintf(stderr, "pack: RESIDENT_DENSE = %.2f MiB (%zu tensors) in %.2f s\n",
+            hdr.res_size / 1048576.0, tdir.size(), now_s() - t0);
+
+    // -------------------------------------------------------------- Region 2: MOE_BANK (streaming, <250 MiB RAM!)
+    hdr.moe_off = hdr.res_off + hdr.res_size;
+    uint64_t moe_cursor = 0;
+    inkpack::EmapSection emap;
+    for (int ip = 0; ip < 24; ++ip)
+        for (int e = 0; e < 128; ++e) emap.orig_id[ip][e] = -1;
+
+    bool checked_q2_exact = false;
+    int total_surv = 0;
+    const double t_moe0 = now_s();
+
+    for (int ip = 0; ip < 24; ++ip) {
+        const auto & pl = plans[ip];
+        const int n_keep = pl.n_keep;
+        total_surv += n_keep;
+        const inkpack::MoeDtype gu_dt = parse_moe_dtype(gu_dt_str, ip);
+        const inkpack::MoeDtype dn_dt = parse_moe_dtype(dn_dt_str, ip);
+
+        hdr.n_experts[ip] = (uint16_t) n_keep;
+        hdr.gu_dtype[ip]  = (uint8_t) gu_dt;
+        hdr.dn_dtype[ip]  = (uint8_t) dn_dt;
+        hdr.gu_stride[ip] = inkpack::align_up(inkpack::moe_expert_bytes(gu_dt, 2304, 2304), inkpack::TENSOR_ALIGN);
+        hdr.dn_stride[ip] = inkpack::align_up(inkpack::moe_expert_bytes(dn_dt, 1152, 2304), inkpack::TENSOR_ALIGN);
+
+        for (int k = 0; k < n_keep; ++k) emap.orig_id[ip][k] = (int16_t) pl.surv_orig[k];
+
+        // Load expert scales (default 1.0f on L20..23)
+        std::vector<float> gu_sc(128, 1.0f), dn_sc(128, 1.0f);
+        int64_t ne0, ne1;
+        if (src_map.count(bn(ip, "ffn_gate_up_exps.scale"))) gu_sc = load_f32_scaled(bn(ip, "ffn_gate_up_exps.scale"), nullptr, false, ne0, ne1);
+        if (src_map.count(bn(ip, "ffn_down_exps.scale")))    dn_sc = load_f32_scaled(bn(ip, "ffn_down_exps.scale"), nullptr, false, ne0, ne1);
+
+        const SrcTensor & st_gu = src_map[bn(ip, "ffn_gate_up_exps.weight")];
+        const SrcTensor & st_dn = src_map[bn(ip, "ffn_down_exps.weight")];
+        const size_t src_gu_bytes = ggml_row_size(st_gu.type, 2304) * 2304;
+        const size_t src_dn_bytes = ggml_row_size(st_dn.type, 1152) * 2304;
+
+        // Pre-compute layer-average x_sq & h_sq for smoothing per-expert importance
+        std::vector<float> layer_x_avg(2304, 1.0f), layer_h_avg(1152, 1.0f);
+        {
+            const double inv_xc = 1.0 / std::max<uint64_t>(1, cal.ffn_in_cnt[ip]);
+            for (int c = 0; c < 2304; ++c) layer_x_avg[c] = (float)(cal.ffn_in_sq[(size_t) ip * 2304 + c] * inv_xc);
+            double hsum[1152] = {};
+            uint64_t hcnt = 0;
+            for (int e = 0; e < 128; ++e) {
+                hcnt += cal.exp_count[(size_t) ip * 128 + e];
+                const float * eh = &cal.exp_h_sq[((size_t) ip * 128 + e) * 1152];
+                for (int c = 0; c < 1152; ++c) hsum[c] += eh[c];
+            }
+            const double inv_hc = 1.0 / std::max<uint64_t>(1, hcnt);
+            for (int c = 0; c < 1152; ++c) layer_h_avg[c] = (float)(hsum[c] * inv_hc);
+        }
+
+        // Reserve file offsets for this layer's gate_up and down banks
+        moe_cursor = inkpack::align_up(moe_cursor, inkpack::TENSOR_ALIGN);
+        hdr.gu_off[ip] = moe_cursor;
+        moe_cursor += (uint64_t) n_keep * hdr.gu_stride[ip];
+        moe_cursor = inkpack::align_up(moe_cursor, inkpack::TENSOR_ALIGN);
+        hdr.dn_off[ip] = moe_cursor;
+        moe_cursor += (uint64_t) n_keep * hdr.dn_stride[ip];
+
+        // Parallel repack of the n_keep experts in this layer (each thread uses ~24 MiB RAM!)
+        std::atomic<int> next_k{0};
+        const size_t gu_row_b = inkpack::moe_row_bytes(gu_dt, 2304);
+        const size_t dn_row_b = inkpack::moe_row_bytes(dn_dt, 1152);
+        const auto & s_f = awq_f[ip];
+
+        auto worker = [&]() {
+            std::vector<uint8_t> raw_gu(src_gu_bytes), raw_dn(src_dn_bytes);
+            std::vector<float> f_gu(2304 * 2304), f_dn(2304 * 1152);
+            std::vector<uint8_t> out_gu(hdr.gu_stride[ip]), out_dn(hdr.dn_stride[ip]);
+            std::vector<float> imp_x(2304), imp_h(1152);
+
+            for (;;) {
+                const int k = next_k.fetch_add(1);
+                if (k >= n_keep) break;
+                const int orig_e = pl.surv_orig[k];
+                const uint64_t ec = std::max<uint64_t>(1, cal.exp_count[(size_t) ip * 128 + orig_e]);
+
+                // --- 1. gate_up: dequant -> fold gu_scale & AWQ -> pair-interleave [g_r, u_r] -> quantize INK_Q2L
+                if (!pread_all(fd_in, raw_gu.data(), src_gu_bytes, st_gu.foff + (uint64_t) orig_e * src_gu_bytes)) abort();
+                ggml_get_type_traits(st_gu.type)->to_float(raw_gu.data(), f_gu.data(), 2304LL * 2304LL);
+
+                const float * ex_x = &cal.exp_x_sq[((size_t) ip * 128 + orig_e) * 2304];
+                double im_mean = 0.0;
+                for (int c = 0; c < 2304; ++c) {
+                    const float sj = s_f[c];
+                    const float v = (ex_x[c] / (float) ec + 0.05f * layer_x_avg[c]) / (sj * sj);
+                    imp_x[c] = v;
+                    im_mean += v;
+                }
+                im_mean = std::max(1e-12, im_mean / 2304.0);
+                for (int c = 0; c < 2304; ++c) imp_x[c] = std::max(1e-4f, (float)(imp_x[c] / im_mean));
+
+                const float gsc = gu_sc[orig_e];
+                memset(out_gu.data(), 0, out_gu.size());
+                for (int r = 0; r < 1152; ++r) {
+                    // Gate row r -> output row 2*r
+                    float * g_row = f_gu.data() + (size_t) r * 2304;
+                    for (int c = 0; c < 2304; ++c) g_row[c] *= (gsc * s_f[c]);
+                    quantize_q2l_row(gu_dt, g_row, imp_x.data(), 2304, out_gu.data() + (size_t)(2 * r) * gu_row_b);
+                    // Up row (1152 + r) -> output row 2*r + 1
+                    float * u_row = f_gu.data() + (size_t)(1152 + r) * 2304;
+                    for (int c = 0; c < 2304; ++c) u_row[c] *= (gsc * s_f[c]);
+                    quantize_q2l_row(gu_dt, u_row, imp_x.data(), 2304, out_gu.data() + (size_t)(2 * r + 1) * gu_row_b);
+                }
+                if (!pwrite_all(fd_out, out_gu.data(), out_gu.size(), hdr.moe_off + hdr.gu_off[ip] + (uint64_t) k * hdr.gu_stride[ip])) abort();
+
+                // --- 2. down: bit-exact fast path if Q2_0 -> Q2L64, else weighted quantize
+                if (!pread_all(fd_in, raw_dn.data(), src_dn_bytes, st_dn.foff + (uint64_t) orig_e * src_dn_bytes)) abort();
+                memset(out_dn.data(), 0, out_dn.size());
+                const float dsc = dn_sc[orig_e];
+                if (st_dn.type == GGML_TYPE_Q2_0 && dn_dt == inkpack::DTYPE_Q2L64) {
+                    convert_q2_0_expert_to_q2l64(raw_dn.data(), 2304, 1152, dsc, out_dn.data());
+                    if (!checked_q2_exact && k == 0) {
+                        checked_q2_exact = true;
+                        ggml_get_type_traits(st_dn.type)->to_float(raw_dn.data(), f_dn.data(), 2304LL * 1152LL);
+                        std::vector<float> dec(1152);
+                        float mx = 0.0f;
+                        for (int r = 0; r < 2304; ++r) {
+                            inkpack::dequantize_q2l64_row((const inkpack::blk_q2l64 *)(out_dn.data() + (size_t) r * dn_row_b), 1152, dec.data());
+                            for (int c = 0; c < 1152; ++c) mx = std::max(mx, fabsf(dec[c] - f_dn[(size_t) r * 1152 + c] * dsc));
+                        }
+                        fprintf(stderr, "pack: Q2_0 -> INK_Q2L64 exact self-check L%02d e%d: max_abs_err = %.2e %s\n",
+                                ip, orig_e, mx, mx < 5e-3f ? "PASS" : "FAIL");
+                        if (mx >= 5e-3f) abort();
+                    }
+                } else {
+                    ggml_get_type_traits(st_dn.type)->to_float(raw_dn.data(), f_dn.data(), 2304LL * 1152LL);
+                    const float * ex_h = &cal.exp_h_sq[((size_t) ip * 128 + orig_e) * 1152];
+                    double hm_mean = 0.0;
+                    for (int c = 0; c < 1152; ++c) {
+                        const float v = ex_h[c] / (float) ec + 0.05f * layer_h_avg[c];
+                        imp_h[c] = v;
+                        hm_mean += v;
+                    }
+                    hm_mean = std::max(1e-12, hm_mean / 1152.0);
+                    for (int c = 0; c < 1152; ++c) imp_h[c] = std::max(1e-4f, (float)(imp_h[c] / hm_mean));
+                    for (int r = 0; r < 2304; ++r) {
+                        float * d_row = f_dn.data() + (size_t) r * 1152;
+                        if (dsc != 1.0f) for (int c = 0; c < 1152; ++c) d_row[c] *= dsc;
+                        quantize_q2l_row(dn_dt, d_row, imp_h.data(), 1152, out_dn.data() + (size_t) r * dn_row_b);
+                    }
+                }
+                if (!pwrite_all(fd_out, out_dn.data(), out_dn.size(), hdr.moe_off + hdr.dn_off[ip] + (uint64_t) k * hdr.dn_stride[ip])) abort();
+            }
+        };
+
+        std::vector<std::thread> th;
+        for (int t = 0; t < n_threads; ++t) th.emplace_back(worker);
+        for (auto & x : th) x.join();
+        fprintf(stderr, "pack: L%02d %3d/128 experts (retE %.1f%%, gu=%s, dn=%s) [%.1f s]\n",
+                ip, n_keep, 100.0 * pl.retained_energy,
+                gu_dt == inkpack::DTYPE_Q2L64 ? "Q2L64" : "Q2L128",
+                dn_dt == inkpack::DTYPE_Q2L64 ? "Q2L64" : "Q2L128",
+                now_s() - t_moe0);
+    }
+    hdr.moe_size = inkpack::align_up(moe_cursor, inkpack::PAGE_ALIGN);
+    fprintf(stderr, "pack: MOE_BANK = %.2f MiB (%d experts) in %.2f s\n",
+            hdr.moe_size / 1048576.0, total_surv, now_s() - t_moe0);
+
+    // -------------------------------------------------------------- Region 3: LM_HEAD (streamed in chunks of 8192 rows!)
+    hdr.lm_off       = hdr.moe_off + hdr.moe_size;
+    hdr.lm_ggml_type = (uint32_t) lm_dt;
+    hdr.lm_row_bytes = (uint32_t) ggml_row_size(lm_dt, 2304);
+    {
+        const double t_lm0 = now_s();
+        const SrcTensor & st_lm = src_map["output.weight"];
+        const size_t src_row = ggml_row_size(st_lm.type, 2304);
+        const int64_t nrows  = st_lm.ne[1];
+        auto im_lm = compute_imatrix(cal.out_in_sq.data(), cal.out_in_cnt, &awq_o, 2304);
+        const int64_t blk_rows = 8192;
+        std::vector<uint8_t> raw_chunk((size_t) blk_rows * src_row);
+        std::vector<float>   f_chunk((size_t) blk_rows * 2304);
+        std::vector<uint8_t> q_chunk((size_t) blk_rows * hdr.lm_row_bytes);
+        for (int64_t r0 = 0; r0 < nrows; r0 += blk_rows) {
+            const int64_t nr = std::min(blk_rows, nrows - r0);
+            if (!pread_all(fd_in, raw_chunk.data(), (size_t) nr * src_row, st_lm.foff + (uint64_t) r0 * src_row)) abort();
+            ggml_get_type_traits(st_lm.type)->to_float(raw_chunk.data(), f_chunk.data(), nr * 2304LL);
+            scale_cols(f_chunk, nr, 2304, awq_o);
+            quantize_matrix_mt(lm_dt, f_chunk.data(), q_chunk.data(), nr, 2304, im_lm.data(), n_threads);
+            if (!pwrite_all(fd_out, q_chunk.data(), (size_t) nr * hdr.lm_row_bytes, hdr.lm_off + (uint64_t) r0 * hdr.lm_row_bytes)) abort();
+        }
+        hdr.lm_size = inkpack::align_up((uint64_t) nrows * hdr.lm_row_bytes, inkpack::PAGE_ALIGN);
+        fprintf(stderr, "pack: LM_HEAD (%s) = %.2f MiB in %.2f s\n", ggml_type_name(lm_dt), hdr.lm_size / 1048576.0, now_s() - t_lm0);
+    }
+
+    // -------------------------------------------------------------- Region 4: TOKEN_EMBD (verbatim streaming copy)
+    hdr.emb_off = hdr.lm_off + hdr.lm_size;
+    {
+        const SrcTensor & st_emb = src_map["token_embd.weight"];
+        hdr.emb_ggml_type = (uint32_t) st_emb.type;
+        hdr.emb_row_bytes = (uint32_t) ggml_row_size(st_emb.type, st_emb.ne[0]);
+        const size_t buf_sz = 4u << 20;
+        std::vector<uint8_t> buf(buf_sz);
+        size_t done = 0;
+        while (done < st_emb.nbytes) {
+            const size_t n = std::min(buf_sz, st_emb.nbytes - done);
+            if (!pread_all(fd_in, buf.data(), n, st_emb.foff + done)) abort();
+            if (!pwrite_all(fd_out, buf.data(), n, hdr.emb_off + done)) abort();
+            done += n;
+        }
+        hdr.emb_size = inkpack::align_up(st_emb.nbytes, inkpack::PAGE_ALIGN);
+        fprintf(stderr, "pack: TOKEN_EMBD (%s) = %.2f MiB (mmap page-cached, 0 wired RAM)\n",
+                ggml_type_name(st_emb.type), hdr.emb_size / 1048576.0);
+    }
+
+    // -------------------------------------------------------------- Region 5: Extensible Sections (EMAP)
+    uint64_t sec_cursor = hdr.emb_off + hdr.emb_size;
+    std::vector<inkpack::SectionEntry> sdir;
+    {
+        inkpack::SectionEntry se = {};
+        se.tag  = inkpack::TAG_EMAP;
+        se.flags = 0;
+        se.off  = sec_cursor;
+        se.size = sizeof(emap);
+        if (!pwrite_all(fd_out, &emap, sizeof(emap), se.off)) abort();
+        sec_cursor = inkpack::align_up(sec_cursor + sizeof(emap), inkpack::PAGE_ALIGN);
+        sdir.push_back(se);
+    }
+
+    // Write tensor directory + section directory + header
+    hdr.n_tensors  = (uint32_t) tdir.size();
+    hdr.sec_dir_off = inkpack::align_up(hdr.tensor_dir_off + (uint64_t) tdir.size() * sizeof(inkpack::TensorEntry), 64);
+    hdr.n_sections = (uint32_t) sdir.size();
+    hdr.total_file_bytes = sec_cursor;
+
+    if (hdr.sec_dir_off + 64u * sizeof(inkpack::SectionEntry) > DIR_RESERVED_END) {
+        fprintf(stderr, "pack: directory overflow (%llu > %llu)\n",
+                (unsigned long long)(hdr.sec_dir_off + 64u * sizeof(inkpack::SectionEntry)),
+                (unsigned long long) DIR_RESERVED_END);
+        return 1;
+    }
+    if (ftruncate(fd_out, (off_t) hdr.total_file_bytes) != 0) { fprintf(stderr, "pack: ftruncate failed\n"); return 1; }
+    if (!pwrite_all(fd_out, tdir.data(), tdir.size() * sizeof(inkpack::TensorEntry), hdr.tensor_dir_off)) return 1;
+    if (!pwrite_all(fd_out, sdir.data(), sdir.size() * sizeof(inkpack::SectionEntry), hdr.sec_dir_off)) return 1;
+    if (!pwrite_all(fd_out, &hdr, sizeof(hdr), 0)) return 1;
+
+    close(fd_out);
+    close(fd_in);
+    gguf_free(g);
+    ggml_free(meta);
+
+    const double wired_gib = (hdr.res_size + hdr.moe_size + hdr.lm_size) / 1073741824.0;
+    const double file_gib  = hdr.total_file_bytes / 1073741824.0;
+    fprintf(stderr, "pack: DONE %s in %.2f s | wired RAM = %.3f GiB (res %.1f + moe %.1f + lm %.1f MiB) | file = %.3f GiB (+emb %.1f MiB)\n",
+            out_path.c_str(), now_s() - t0, wired_gib,
+            hdr.res_size / 1048576.0, hdr.moe_size / 1048576.0, hdr.lm_size / 1048576.0,
+            file_gib, hdr.emb_size / 1048576.0);
+    return 0;
+}
+
+// ------------------------------------------------------------------ Subcommand 4: attach
+static uint32_t parse_tag4(const char * s) {
+    if (strlen(s) != 4) { fprintf(stderr, "attach: TAG must be 4 chars (SHRT/VCFG/DRFT/EMAP)\n"); exit(1); }
+    return (uint32_t)(uint8_t)s[0] | ((uint32_t)(uint8_t)s[1] << 8) |
+           ((uint32_t)(uint8_t)s[2] << 16) | ((uint32_t)(uint8_t)s[3] << 24);
+}
+
+static int cmd_attach(int argc, char ** argv) {
+    if (argc < 5) {
+        fprintf(stderr, "usage: ink-repack attach MODEL.inkpack TAG PAYLOAD.bin\n");
+        return 1;
+    }
+    const std::string pack_path = argv[2];
+    const uint32_t tag = parse_tag4(argv[3]);
+    const std::string pay_path = argv[4];
+
+    FILE * pf = fopen(pay_path.c_str(), "rb");
+    if (!pf) { fprintf(stderr, "attach: cannot open %s\n", pay_path.c_str()); return 1; }
+    fseek(pf, 0, SEEK_END);
+    const size_t pay_sz = (size_t) ftell(pf);
+    fseek(pf, 0, SEEK_SET);
+    std::vector<uint8_t> payload(pay_sz);
+    if (pay_sz > 0 && fread(payload.data(), 1, pay_sz, pf) != pay_sz) { fclose(pf); return 1; }
+    fclose(pf);
+
+    int fd = open(pack_path.c_str(), O_RDWR);
+    if (fd < 0) { fprintf(stderr, "attach: cannot open %s\n", pack_path.c_str()); return 1; }
+    inkpack::InkPackHeader hdr = {};
+    if (!pread_all(fd, &hdr, sizeof(hdr), 0) || hdr.magic != inkpack::MAGIC) {
+        fprintf(stderr, "attach: invalid .inkpack header\n"); close(fd); return 1;
+    }
+    std::vector<inkpack::SectionEntry> sdir(hdr.n_sections);
+    if (hdr.n_sections > 0 && !pread_all(fd, sdir.data(), sdir.size() * sizeof(inkpack::SectionEntry), hdr.sec_dir_off)) {
+        close(fd); return 1;
+    }
+
+    int idx = -1;
+    for (size_t i = 0; i < sdir.size(); ++i) if (sdir[i].tag == tag) { idx = (int) i; break; }
+
+    uint64_t write_off = 0;
+    if (idx >= 0 && inkpack::align_up(pay_sz, inkpack::PAGE_ALIGN) <= inkpack::align_up(sdir[idx].size, inkpack::PAGE_ALIGN)) {
+        write_off = sdir[idx].off;
+        sdir[idx].size = pay_sz;
+    } else {
+        write_off = inkpack::align_up(hdr.total_file_bytes, inkpack::PAGE_ALIGN);
+        inkpack::SectionEntry se = {tag, 0, write_off, pay_sz};
+        if (idx >= 0) sdir[idx] = se;
+        else {
+            if (sdir.size() >= 64) { fprintf(stderr, "attach: section table full (64)\n"); close(fd); return 1; }
+            sdir.push_back(se);
+            hdr.n_sections = (uint32_t) sdir.size();
+        }
+        hdr.total_file_bytes = inkpack::align_up(write_off + pay_sz, inkpack::PAGE_ALIGN);
+        if (ftruncate(fd, (off_t) hdr.total_file_bytes) != 0) { close(fd); return 1; }
+    }
+    if (pay_sz > 0 && !pwrite_all(fd, payload.data(), pay_sz, write_off)) { close(fd); return 1; }
+    if (!pwrite_all(fd, sdir.data(), sdir.size() * sizeof(inkpack::SectionEntry), hdr.sec_dir_off)) { close(fd); return 1; }
+    if (!pwrite_all(fd, &hdr, sizeof(hdr), 0)) { close(fd); return 1; }
+    close(fd);
+    fprintf(stderr, "attach: wrote section '%s' (%zu B at off %llu) -> %s (total %.3f GiB)\n",
+            argv[3], pay_sz, (unsigned long long) write_off, pack_path.c_str(), hdr.total_file_bytes / 1073741824.0);
+    return 0;
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: ink-repack calib|inspect|pack|attach ...\n");
+        return 1;
+    }
+    const std::string cmd = argv[1];
+    if (cmd == "calib")   return cmd_calib(argc, argv);
+    if (cmd == "inspect") return cmd_inspect(argc, argv);
+    if (cmd == "pack")    return cmd_pack(argc, argv);
+    if (cmd == "attach")  return cmd_attach(argc, argv);
+    fprintf(stderr, "unknown command '%s'\n", cmd.c_str());
+    return 1;
+}
