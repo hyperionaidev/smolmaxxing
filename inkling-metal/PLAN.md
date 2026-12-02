@@ -131,3 +131,27 @@ Changes in `kernels/inkling.metal` and `src/engine.mm`:
   - **91–93% top-1 quality preset (`CORE_TAU=1 PROB_TAU=0.08 MIN_K=5 CAP=48`):** `pqual` **`ppl 3.670`** (golden `3.714`), **`91.1%` top-1** (`93.2%` at `CAP=64`), `KL 0.0688` | **`108.9–111.5 tok/s`** 1280-tok prefill (`67.2 tok/s` 447-tok) | **`16.2 tok/s`** warm `T=1` decode.
   - **88.5% top-1 balanced (`CORE_TAU=1 PROB_TAU=0.10 MIN_K=4 CAP=48`):** `pqual` `ppl 3.900`, `88.5%` top-1 | **`111.5 tok/s`** 1280-tok prefill (`11.48 s`) | **`17.5 tok/s`** warm `T=1` decode (`14.77 tok/s` `spec` on prose at `64.5%` accept).
   - **Max throughput (`PROB_TAU=0.12` + `spec` / `CAP=24`):** **`22.23 tok/s`** decode (`128 tok` in `5.76 s`, `26.0 tok/s` GPU — **131×** vs stock llama.cpp) | **`139.0 tok/s`** 1280-tok prefill (**17.4×** vs patched llama.cpp).
+
+## P11 — True 8-Core CPU + 8-Core GPU Heterogeneous Decode, Free `Q8_0` Loop Control & 94.2% Top-1 Quality Breakthrough (2026-12-02)
+- **Root-cause quality ablation** isolated two independent ~6% top-1 losses from exact FP16 (`97.9%` top-1, `KL 0.0015`): `ATTN_Q4` quant (`-6.3%` top-1, `+0.0262` KL — driven largely by `Q4_0` on the rank-64 `loop_ctrl` bottleneck) and `GPU_ROUTE=1` random miss substitution (`-5.8%` top-1, `+0.0319` KL).
+- **Quality & smart routing (`INK_ATTN_Q4K=1`, `INK_CTRL_Q8=1`, `INK_MISS_SUB_RATIO=0.7`, `INK_CACHE_ALG=1`, `INK_COACT_PF=4`, `INK_TOP_P` + `INK_RES_TOP_P=1`)**:
+  - `ATTN_Q4K` + `CTRL_Q8` (`590.5 MiB` resident, `+13.5 MiB` vs P10) recovers `+2.1–3.2%` top-1 and cuts KL `-0.013` vs `ATTN_Q4`.
+  - Weight-renormalized miss drop / ratio-gated substitution (`INK_MISS_SUB_RATIO=0.7`) eliminates unrelated resident expert noise (**`+3.1%` top-1 AND faster**).
+  - Aged-LFU + core-boost eviction (`INK_CACHE_ALG=1`) + prefill-seeded Markov next-token prefetch (`INK_COACT_PF=4`) + priority miss prefetch raise hit rate to `97.5–97.8%` and cut KL to `0.0489–0.0509`.
+  - Resident-mass Top-P pruning (`INK_TOP_P` + `INK_RES_TOP_P=1` + `INK_CORE_TAU=1`) wired into BOTH decode and prefill `moe()` (restoring **`110.0–110.7 tok/s`** 1280-tok prefill with `ATTN_Q4K + CTRL_Q8`).
+  - Adaptive longest-match suffix `ink-check spec` (`L=2..16`, online utility gate) jumps zero-repetition prose `spec` from `12.78 → 18.35 tok/s` (`+43.6%`).
+- **True 8-Core M1 CPU + 8-Core GPU heterogeneous compute (`src/cpu_hybrid.h`, `src/cpu_tables.h`, `MTLSharedEvent`)**:
+  - **4 Firestorm P-cores (`QOS_CLASS_USER_INTERACTIVE`)**: ARM64 NEON `SDOT` (`vdotq_s32`) `Q3_K` LM-head split (`INK_CPU_LM_PCT=50`: **`1.81×`** `T=1` `6.40 → 3.53 ms`, **`1.97×`** `T=4` `22.80 → 11.55 ms`) + NEON FP16 MoE split (`INK_CPU_EXPERTS=2`, `INK_CPU_GROUP_MASK=15`: ~80–88 experts/tok across 44/48 visits, `1.29–1.63×` per-layer overlap, auto-gated at `INK_CPU_EXPERTS_MAX_CTX=768`).
+  - **4 Icestorm E-cores (`QOS_CLASS_UTILITY`)**: async `IOPool` SSD prefetches isolated from P-core compute.
+  - **Wall-gap elimination**: separate OS-cached `fd_emb` + `16,384`-row hot-vocab preload (`19.1 MiB` plain CPU RAM) + O(1) PSO cache crushed `pre` wall gap **`3.5–4.1 ms → 0.14 ms/tok`**.
+- **Lossless Metal GPU decode & verify overhaul (`FUSED_DN=3`, `FUSED_DENSE=1`, zero-spill `T=2..8`)**:
+  - `ink_ctrl_up_mix_q8_0` **`5.25×`** (`59.0 → 11.2 us`, `rel 7.3e-8`) + concurrent `control_batch3` (`loop_ctrl 4.78 → 1.65 ms`) makes `CTRL_Q8` **zero GPU penalty** vs `ATTN_Q4`.
+  - `NR=8` constant `half4`-LUT `ink_mv_id_q2_0` (`1.08–1.15×` across 45/48 layers); fused `attn+gate`, `conv_kv+clip+kv_store`, `post_conv+res+norm`, `ffn_post_conv+res`, `Q4_0` `qgr5`.
+  - Dedicated `7.6 MiB` decode MoE scratch (`b_gu_d/b_h_d/b_y_d`) cuts 1-CB decode wired Metal working set by `~218 MiB` (eliminates `UB=1280` Metal OOM).
+  - Zero-spill `T=2..8` batched verify (`vbench` `3/3` exact rollback: `T=1 54.18 ms`, `T=2 101.68 ms`, `T=6 306.02 ms`).
+- **Final verified P11 Pareto frontier (`3584 MiB` cache, `590.5 MiB` resident, `CAP=48`, unmodified 7.2 GiB GGUF):**
+  - **94.2% Top-1 Quality Crown (`TOP_P=0.90 RES_TOP_P=1`):** `pqual` **`94.2%` top-1**, `ppl 3.767`, `KL 0.0622` | **`17.37 tok/s`** cold `pqual` (`16.80` 447-bench, `16.31` 1280-bench) | **`110.0 tok/s`** 1280-tok prefill (`63.3` 447-tok).
+  - **92.7% Top-1 Flagship (`CORE_TAU=1 PROB_TAU=0.08 MIN_K=5`):** `pqual` **`92.7%` top-1**, **`ppl 3.683`** (beats golden `3.714`), `KL 0.0644` | **`18.15 tok/s`** cold `pqual` (`16.89` 447-bench, `16.33` 1280-bench) | **`109.2 tok/s`** 1280-tok prefill (`64.1` 447-tok).
+  - **92.7% Top-1 Full Top-8 (no pruning):** `pqual` **`92.7%` top-1**, `ppl 3.724`, **`KL 0.0509`** | **`17.27 tok/s`** cold `pqual` (`16.00` 447-bench, **+30.7% faster & +2.6% top-1** vs P10 top-8!).
+  - **90.6% Top-1 Balanced (`TOP_P=0.85 RES_TOP_P=1`):** `pqual` **`90.6%` top-1**, **`ppl 3.636`** (beats golden), `KL 0.0645` | **`18.39 tok/s`** cold `pqual` (**`18.5 tok/s`** warm `T=1`, **`17.94`** 447-bench, **`18.35`** prose `spec`, **`16.35`** 1280-bench) | **`107.1 tok/s`** 1280-tok prefill (`64.4` 447-tok).
+  - **90.1% Top-1 High-Speed (`TOP_P=0.82 RES_TOP_P=1`):** `pqual` **`90.1%` top-1** | **`18.79 tok/s`** cold `pqual` (**`18.36`** 447-bench, **`16.64`** 1280-bench) | **`110.7 tok/s`** 1280-tok prefill (`65.1` 447-tok).
