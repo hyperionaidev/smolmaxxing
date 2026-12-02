@@ -56,3 +56,11 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
 endif()
 
 add_executable(ioprobe tools/ioprobe.cpp)
+
+add_executable(ink-spec-fit tools/ink_spec_fit.cpp)
+target_include_directories(ink-spec-fit PRIVATE src ${LLAMA_INC})
+target_link_directories(ink-spec-fit PRIVATE ${LLAMA_LIB})
+target_link_libraries(ink-spec-fit PRIVATE ggml-base "-framework Accelerate")
+
+add_executable(ink-tok tools/ink_tok.cpp)
+link_llama(ink-tok)

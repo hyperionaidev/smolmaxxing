@@ -5551,82 +5551,247 @@ kernel void ink_lm_shortlist_select(
     }
 }
 
-// Stage 2: Exact indexed Q3_K + softcap on ONLY the K candidate rows per token!
-// Grid: ((K + 3) / 4, T, 1), TG: (32, 2, 1) -> NR=2 candidates/SG, 4 candidates/TG (high GPU occupancy for K=512..4096).
-struct ink_mv_q3k_idx_args {
-    int32_t  ne00;
-    int32_t  K;
-    int32_t  n_vocab_pad;
-    uint64_t nb01;
-    float    softcap;
-};
+// Stage 2: Exact Q3_K mat-vec + inline softcap on ONLY the K shortlist vocab IDs per token t.
+// Grid: ((K + NR*NSG - 1) / (NR*NSG), T, 1), TG: (32, 2, 1), NR=2 (high GPU occupancy for K=512..4096).
+struct ink_mv_q3k_idx_args { int32_t ne00; int32_t ne01; int32_t K; int32_t T; int32_t dst_stride; uint64_t nb01; float softcap; };
 
 kernel void ink_mv_q3_K_indexed(
         constant ink_mv_q3k_idx_args & a [[buffer(0)]],
-        device const char *    src0      [[buffer(1)]], // LM_HEAD Q3_K
-        device const float *   src1      [[buffer(2)]], // [T][ne00]
-        device const int32_t * cand_ids  [[buffer(3)]], // [T][K]
-        device float *         dst       [[buffer(4)]], // [T][n_vocab_pad]
-        uint2  tgpig [[threadgroup_position_in_grid]],
+        device const char *    src0      [[buffer(1)]],
+        device const float *   src1      [[buffer(2)]],
+        device const int32_t * short_ids [[buffer(3)]],
+        device float *         dst       [[buffer(4)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort nsg   [[simdgroups_per_threadgroup]]) {
     constexpr int NR = 2;
-    const int ci0 = ((int) tgpig.x * (int) nsg + (int) sgitg) * NR;
-    const int t   = (int) tgpig.y;
-    if (ci0 >= a.K) return;
+    const int t = (int) tgpig.y;
+    const int base_idx = ((int) tgpig.x * (int) nsg + (int) sgitg) * NR;
+    if (t >= a.T || base_idx >= a.K) return;
 
-    const int32_t r0 = cand_ids[(int64_t) t * a.K + ci0];
-    const int32_t r1 = (ci0 + 1 < a.K) ? cand_ids[(int64_t) t * a.K + ci0 + 1] : -1;
-    device const char * row0 = (r0 >= 0) ? (src0 + (uint64_t) r0 * a.nb01) : nullptr;
-    device const char * row1 = (r1 >= 0) ? (src0 + (uint64_t) r1 * a.nb01) : nullptr;
-    device const float * xt  = src1 + (int64_t) t * a.ne00;
+    int row_id[NR];
+    for (int r = 0; r < NR; ++r) {
+        const int idx = base_idx + r;
+        const int rid = idx < a.K ? short_ids[t * a.K + idx] : -1;
+        row_id[r] = (rid >= 0 && rid < a.ne01) ? rid : -1;
+    }
+    if (row_id[0] < 0 && row_id[1] < 0) return;
 
-    const int nb16 = a.ne00 >> 4;
-    float s0 = 0.0f, s1 = 0.0f;
+    const int nb16 = a.ne00 / 16;
+    float sumf[NR] = {0.0f, 0.0f};
+    device const float * x_row = src1 + (uint64_t) t * a.ne00;
 
     for (int ib16 = (int) tiisg; ib16 < nb16; ib16 += 32) {
-        device const float4 * y4 = (device const float4 *)(xt + ib16 * 16);
+        device const float4 * y4 = (device const float4 *)(x_row + ib16 * 16);
         const half4 y0 = half4(y4[0]), y1 = half4(y4[1]), y2 = half4(y4[2]), y3 = half4(y4[3]);
 
-        const int ibl = ib16 >> 4, is = ib16 & 15, ip = is >> 3, il = (is >> 1) & 3, ir = is & 1;
+        const int ibl = ib16 >> 4;
+        const int is  = ib16 & 15;
+        const int ip  = is >> 3;
+        const int il  = (is >> 1) & 3;
+        const int ir  = is & 1;
         const uint8_t q_sh = (uint8_t)(2 * il);
         const uint8_t hm_m = (uint8_t)(1u << (is >> 1));
-        const int q_off = 32 * ip + 16 * ir, h_off = 16 * ir;
+        const int q_off = 32 * ip + 16 * ir;
+        const int h_off = 16 * ir;
         const int sc_hi_idx = 8 + (is & 3);
         const uint8_t sc_hi_sh = (uint8_t)(2 * (is >> 2));
 
-        #define Q3K_IDX_ROW(RP, ACC) if (RP != nullptr) { \
-            device const block_q3_K * xb = (device const block_q3_K *)(RP) + ibl; \
-            const uint8_t lo_s = is < 8 ? (xb->scales[is] & 0x0Fu) : (xb->scales[is - 8] >> 4); \
-            const uint8_t hi_s = ((xb->scales[sc_hi_idx] >> sc_hi_sh) & 3u) << 4; \
-            const float sc = float(xb->d) * float((int)(lo_s | hi_s) - 32); \
-            device const uint16_t * qp = (device const uint16_t *)(xb->qs + q_off); \
-            device const uint16_t * hp = (device const uint16_t *)(xb->hmask + h_off); \
-            const uchar4 q0 = as_type<uchar4>((uint32_t) qp[0] | ((uint32_t) qp[1] << 16)); \
-            const uchar4 h0 = as_type<uchar4>((uint32_t) hp[0] | ((uint32_t) hp[1] << 16)); \
-            const half4 w0 = half4(char4((q0 >> uchar4(q_sh)) & uchar4(3)) + select(char4(-4), char4(0), (h0 & uchar4(hm_m)) != uchar4(0))); \
-            const uchar4 q1 = as_type<uchar4>((uint32_t) qp[2] | ((uint32_t) qp[3] << 16)); \
-            const uchar4 h1 = as_type<uchar4>((uint32_t) hp[2] | ((uint32_t) hp[3] << 16)); \
-            const half4 w1 = half4(char4((q1 >> uchar4(q_sh)) & uchar4(3)) + select(char4(-4), char4(0), (h1 & uchar4(hm_m)) != uchar4(0))); \
-            const uchar4 q2 = as_type<uchar4>((uint32_t) qp[4] | ((uint32_t) qp[5] << 16)); \
-            const uchar4 h2 = as_type<uchar4>((uint32_t) hp[4] | ((uint32_t) hp[5] << 16)); \
-            const half4 w2 = half4(char4((q2 >> uchar4(q_sh)) & uchar4(3)) + select(char4(-4), char4(0), (h2 & uchar4(hm_m)) != uchar4(0))); \
-            const uchar4 q3 = as_type<uchar4>((uint32_t) qp[6] | ((uint32_t) qp[7] << 16)); \
-            const uchar4 h3 = as_type<uchar4>((uint32_t) hp[6] | ((uint32_t) hp[7] << 16)); \
-            const half4 w3 = half4(char4((q3 >> uchar4(q_sh)) & uchar4(3)) + select(char4(-4), char4(0), (h3 & uchar4(hm_m)) != uchar4(0))); \
-            ACC += sc * float((dot(y0, w0) + dot(y1, w1)) + (dot(y2, w2) + dot(y3, w3))); \
-        }
-        Q3K_IDX_ROW(row0, s0);
-        Q3K_IDX_ROW(row1, s1);
-        #undef Q3K_IDX_ROW
-    }
+        for (int r = 0; r < NR; ++r) {
+            if (row_id[r] < 0) continue;
+            device const block_q3_K * xb = (device const block_q3_K *)(src0 + (uint64_t) row_id[r] * a.nb01 + (uint64_t) ibl * sizeof(block_q3_K));
+            const uint8_t lo_s = is < 8 ? (xb->scales[is] & 0x0Fu) : (xb->scales[is - 8] >> 4);
+            const uint8_t hi_s = ((xb->scales[sc_hi_idx] >> sc_hi_sh) & 3u) << 4;
+            const float sc = float(xb->d) * float((int)(lo_s | hi_s) - 32);
 
-    const float v0 = simd_sum(s0);
-    const float v1 = simd_sum(s1);
-    if (tiisg == 0) {
-        device float * out_row = dst + (int64_t) t * a.n_vocab_pad;
-        if (r0 >= 0) out_row[r0] = a.softcap > 0.0f ? (a.softcap * tanh(v0 / a.softcap)) : v0;
-        if (r1 >= 0) out_row[r1] = a.softcap > 0.0f ? (a.softcap * tanh(v1 / a.softcap)) : v1;
+            device const uint16_t * qp = (device const uint16_t *)(xb->qs + q_off);
+            device const uint16_t * hp = (device const uint16_t *)(xb->hmask + h_off);
+
+            const uchar4 q0 = as_type<uchar4>((uint32_t) qp[0] | ((uint32_t) qp[1] << 16));
+            const uchar4 h0 = as_type<uchar4>((uint32_t) hp[0] | ((uint32_t) hp[1] << 16));
+            const half4 w0 = half4(char4((q0 >> uchar4(q_sh)) & uchar4(3)) + select(char4(-4), char4(0), (h0 & uchar4(hm_m)) != uchar4(0)));
+
+            const uchar4 q1 = as_type<uchar4>((uint32_t) qp[2] | ((uint32_t) qp[3] << 16));
+            const uchar4 h1 = as_type<uchar4>((uint32_t) hp[2] | ((uint32_t) hp[3] << 16));
+            const half4 w1 = half4(char4((q1 >> uchar4(q_sh)) & uchar4(3)) + select(char4(-4), char4(0), (h1 & uchar4(hm_m)) != uchar4(0)));
+
+            const uchar4 q2 = as_type<uchar4>((uint32_t) qp[4] | ((uint32_t) qp[5] << 16));
+            const uchar4 h2 = as_type<uchar4>((uint32_t) hp[4] | ((uint32_t) hp[5] << 16));
+            const half4 w2 = half4(char4((q2 >> uchar4(q_sh)) & uchar4(3)) + select(char4(-4), char4(0), (h2 & uchar4(hm_m)) != uchar4(0)));
+
+            const uchar4 q3 = as_type<uchar4>((uint32_t) qp[6] | ((uint32_t) qp[7] << 16));
+            const uchar4 h3 = as_type<uchar4>((uint32_t) hp[6] | ((uint32_t) hp[7] << 16));
+            const half4 w3 = half4(char4((q3 >> uchar4(q_sh)) & uchar4(3)) + select(char4(-4), char4(0), (h3 & uchar4(hm_m)) != uchar4(0)));
+
+            const half acc = (dot(y0, w0) + dot(y1, w1)) + (dot(y2, w2) + dot(y3, w3));
+            sumf[r] += sc * float(acc);
+        }
+    }
+    for (int r = 0; r < NR; ++r) {
+        const float tot = simd_sum(sumf[r]);
+        if (tiisg == 0 && row_id[r] >= 0) {
+            dst[(uint64_t) t * a.dst_stride + row_id[r]] = a.softcap > 0.0f ? a.softcap * tanh(tot / a.softcap) : tot;
+        }
     }
 }
+
+// ------------------------------------------------------------------ DSpark (DFlash 3-block parallel drafter) kernels
+// 1. Weighted mix of 4 tapped target hidden states + RMSNorm:
+//    out[t, d] = rmsnorm(sum_{m=0}^3 mix[m] * feats[(t*4 + m)*D + d], eps) * norm_w[d]
+// Grid: (T, 1, 1), TG: (256, 1, 1)
+struct ink_ds_mix_args { int32_t D; int32_t n_taps; int32_t T; int32_t tap_stride; float eps; };
+
+kernel void ink_dspark_ctx_mix(
+        constant ink_ds_mix_args & a [[buffer(0)]],
+        device const float * feats   [[buffer(1)]],
+        device const float * mix_w   [[buffer(2)]],
+        device const float * norm_w  [[buffer(3)]],
+        device float *       out     [[buffer(4)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]]) {
+    const int t = (int) tgpig.x;
+    if (t >= a.T) return;
+    const uint64_t t_stride = (uint64_t) a.tap_stride * a.D;
+    device float * dst = out + (uint64_t) t * a.D;
+
+    float m0 = mix_w[0], m1 = a.n_taps > 1 ? mix_w[1] : 0.0f;
+    float m2 = a.n_taps > 2 ? mix_w[2] : 0.0f, m3 = a.n_taps > 3 ? mix_w[3] : 0.0f;
+
+    float ss = 0.0f;
+    for (int j = (int) tid; j < a.D; j += 256) {
+        const uint64_t off = (uint64_t) t * a.D + j;
+        float v = m0 * feats[off];
+        if (a.n_taps > 1) v += m1 * feats[t_stride + off];
+        if (a.n_taps > 2) v += m2 * feats[2 * t_stride + off];
+        if (a.n_taps > 3) v += m3 * feats[3 * t_stride + off];
+        dst[j] = v;
+        ss += v * v;
+    }
+    threadgroup float sh[256];
+    sh[tid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float inv = rsqrt(sh[0] / float(a.D) + a.eps);
+    for (int j = (int) tid; j < a.D; j += 256) {
+        dst[j] = dst[j] * inv * norm_w[j];
+    }
+}
+
+// 2. In-place RoPE on [T, n_heads, head_dim] (head_dim = 128, rope_neox = 1 for split-half or 0 for interleaved)
+// Grid: (n_heads, T, 1), TG: (64, 1, 1)
+struct ink_ds_rope_args { int32_t n_heads; int32_t head_dim; int32_t pos0; int32_t T; float freq_base; int32_t neox; };
+
+kernel void ink_dspark_rope(
+        constant ink_ds_rope_args & a [[buffer(0)]],
+        device float * x [[buffer(1)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]]) {
+    const int h = (int) tgpig.x;
+    const int t = (int) tgpig.y;
+    const int half_d = a.head_dim >> 1;
+    if (h >= a.n_heads || t >= a.T || (int) tid >= half_d) return;
+
+    const float pos = float(a.pos0 + t);
+    const float theta = pos * pow(a.freq_base, -2.0f * float(tid) / float(a.head_dim));
+    const float c = cos(theta), s = sin(theta);
+    device float * vec = x + ((uint64_t) t * a.n_heads + h) * a.head_dim;
+    const int i0 = a.neox ? (int) tid : (int) tid * 2;
+    const int i1 = a.neox ? (int) tid + half_d : (int) tid * 2 + 1;
+    const float x0 = vec[i0], x1 = vec[i1];
+    vec[i0] = x0 * c - x1 * s;
+    vec[i1] = x0 * s + x1 * c;
+}
+
+// 3. Non-causal block attention over injected KV cache [k_start .. pos_anchor-1] (FP16) + block K,V [0 .. B-1] (FP32)
+// Grid: (n_heads, B, 1), TG: (32, 4, 1), head_dim == 128 (4 elements per simdgroup lane).
+struct ink_ds_attn_args { int32_t n_heads; int32_t n_kv_heads; int32_t head_dim; int32_t k_start; int32_t pos_anchor; int32_t B; float scale; };
+
+kernel void ink_dspark_attn(
+        constant ink_ds_attn_args & a [[buffer(0)]],
+        device const float * Q      [[buffer(1)]], // [B, n_heads, 128]
+        device const half *  kc     [[buffer(2)]], // [n_ctx, n_kv_heads * 128]
+        device const half *  vc     [[buffer(3)]], // [n_ctx, n_kv_heads * 128]
+        device const float * K_blk  [[buffer(4)]], // [B, n_kv_heads, 128]
+        device const float * V_blk  [[buffer(5)]], // [B, n_kv_heads, 128]
+        device float *       out    [[buffer(6)]], // [B, n_heads, 128]
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const int h  = (int) tgpig.x;
+    const int b  = (int) tgpig.y;
+    if (h >= a.n_heads || b >= a.B) return;
+    const int kv_h = h / (a.n_heads / a.n_kv_heads);
+    const int kv_w = a.n_kv_heads * a.head_dim;
+
+    device const float4 * q_ptr = (device const float4 *)(Q + ((uint64_t) b * a.n_heads + h) * a.head_dim);
+    const float4 q4 = q_ptr[tiisg] * a.scale;
+
+    const int n_ctx_keys = max(0, a.pos_anchor - a.k_start);
+    const int n_total = n_ctx_keys + a.B;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float4 o4 = float4(0.0f);
+
+    for (int ki = (int) sgitg; ki < n_total; ki += 4) {
+        float4 k4, v4;
+        if (ki < n_ctx_keys) {
+            const int pos = a.k_start + ki;
+            const uint64_t off = (uint64_t) pos * kv_w + kv_h * a.head_dim;
+            k4 = float4(((device const half4 *)(kc + off))[tiisg]);
+            v4 = float4(((device const half4 *)(vc + off))[tiisg]);
+        } else {
+            const int bk = ki - n_ctx_keys;
+            const uint64_t off = (uint64_t) bk * kv_w + kv_h * a.head_dim;
+            k4 = ((device const float4 *)(K_blk + off))[tiisg];
+            v4 = ((device const float4 *)(V_blk + off))[tiisg];
+        }
+        const float score = simd_sum(dot(q4, k4));
+        const float m_new = max(m, score);
+        const float alpha = exp(m - m_new);
+        const float p     = exp(score - m_new);
+        o4 = o4 * alpha + v4 * p;
+        l  = l * alpha + p;
+        m  = m_new;
+    }
+
+    threadgroup float  sh_m[4];
+    threadgroup float  sh_l[4];
+    threadgroup float4 sh_o[4][32];
+    if (tiisg == 0) { sh_m[sgitg] = m; sh_l[sgitg] = l; }
+    sh_o[sgitg][tiisg] = o4;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        float gm = max(max(sh_m[0], sh_m[1]), max(sh_m[2], sh_m[3]));
+        float gl = 0.0f;
+        float4 go = float4(0.0f);
+        for (int s = 0; s < 4; ++s) {
+            if (sh_l[s] > 0.0f) {
+                const float w = exp(sh_m[s] - gm);
+                gl += sh_l[s] * w;
+                go += sh_o[s][tiisg] * w;
+            }
+        }
+        const float inv_l = gl > 0.0f ? (1.0f / gl) : 0.0f;
+        ((device float4 *)(out + ((uint64_t) b * a.n_heads + h) * a.head_dim))[tiisg] = go * inv_l;
+    }
+}
+
+// 4. Fused SiLU(gate) * up for DSpark SwiGLU FFN
+kernel void ink_silu_mul(
+        constant ink_ew_args & a [[buffer(0)]],
+        device const float * gate [[buffer(1)]],
+        device const float * up   [[buffer(2)]],
+        device float *       out  [[buffer(3)]],
+        uint i [[thread_position_in_grid]]) {
+    if ((int) i >= a.n) return;
+    const float g = gate[i];
+    out[i] = (g / (1.0f + exp(-g))) * up[i];
+}
+
+
