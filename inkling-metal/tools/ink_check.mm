@@ -195,8 +195,8 @@ static int run_bench(const char * model, const std::string & logits_file) {
     auto s2 = eng.stats();
     eng.report();
     auto hr = [](const ink::Stats & a, const ink::Stats & b) { return 100.0 * (b.hits - a.hits) / std::max<uint64_t>(1, (b.hits - a.hits) + (b.misses - a.misses)); };
-    printf("prefill %zu tok: %.2f s = %.1f tok/s (read %.2f s, %.0f MiB, hit %.1f%%, gpu wait %.2f s)\n", toks.size(), s1.t_total - s0.t_total,
-           toks.size() / (s1.t_total - s0.t_total), s1.t_read - s0.t_read, (s1.bytes_read - s0.bytes_read) / 1048576.0, hr(s0, s1), s1.t_wait - s0.t_wait);
+    printf("prefill %zu tok: %.2f s = %.1f tok/s (read %.2f s, %.0f MiB, hit %.1f%%, gpu wait %.2f s, gpu busy %.2f s)\n", toks.size(), s1.t_total - s0.t_total,
+           toks.size() / (s1.t_total - s0.t_total), s1.t_read - s0.t_read, (s1.bytes_read - s0.bytes_read) / 1048576.0, hr(s0, s1), s1.t_wait - s0.t_wait, s1.t_gpu - s0.t_gpu);
     printf("decode  %d tok: %.2f s = %.2f tok/s (read %.2f s, %.0f MiB, hit %.1f%%, gpu wait %.2f s, gpu busy %.2f s, %llu cmd bufs)\n", n_dec, s2.t_total - s1.t_total,
            n_dec / (s2.t_total - s1.t_total), s2.t_read - s1.t_read, (s2.bytes_read - s1.bytes_read) / 1048576.0, hr(s1, s2), s2.t_wait - s1.t_wait,
            s2.t_gpu - s1.t_gpu, (unsigned long long) (s2.n_cb - s1.n_cb));

@@ -1231,7 +1231,7 @@ struct Engine::Impl {
         shrt_rank = (int) sh.rank;
         int want_k = getenv("INK_SHRT_K") ? atoi(getenv("INK_SHRT_K")) : (int) sh.default_K;
         shrt_k = std::max(256, std::min(16384, want_k));
-        b_shrt_z       = buf(8 * 128 * 2);
+        b_shrt_z       = buf(8 * 128 * 4);
         b_shrt_cand_sc = buf((size_t) 8 * 16384 * 4);
         b_shrt_cand_id = buf((size_t) 8 * 16384 * 4);
         b_shrt_cands   = buf((size_t) 8 * shrt_k * 4);
@@ -3212,7 +3212,7 @@ struct Engine::Impl {
                 [enc setBuffer:b_x offset:0 atIndex:2];
                 [enc setBuffer:b_ids offset:off atIndex:3];
                 [enc setBuffer:b_h_d offset:0 atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((n_ff + 7) / 8, 1, gpu_k) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((n_ff + 31) / 32, 1, gpu_k) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             }
             bar();
             if (eff_cpu_k == 0 && fused_dn == 1) {
@@ -3227,7 +3227,7 @@ struct Engine::Impl {
                 [enc setBuffer:b_ids offset:off atIndex:3];
                 [enc setBuffer:b_wt offset:off atIndex:4];
                 [enc setBuffer:b_moe offset:0 atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 did_reduce = true;
             } else {
                 struct { int32_t ne00, ne01; uint64_t nb01, stride; } a = {
@@ -3240,7 +3240,7 @@ struct Engine::Impl {
                 [enc setBuffer:b_h_d offset:0 atIndex:2];
                 [enc setBuffer:b_ids offset:off atIndex:3];
                 [enc setBuffer:b_y_d offset:0 atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, gpu_k) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 63) / 64, 1, gpu_k) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             }
         }
         if (eff_cpu_k > 0) {
@@ -3303,7 +3303,7 @@ struct Engine::Impl {
             [enc setBuffer:b_u_mask offset:u_off atIndex:4];
             [enc setBuffer:b_u_count offset:c_off atIndex:5];
             [enc setBuffer:b_h_d offset:0 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((n_ff + 7) / 8, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((n_ff + 31) / 32, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         }
         bar();
         {
@@ -3319,7 +3319,7 @@ struct Engine::Impl {
             [enc setBuffer:b_u_mask offset:u_off atIndex:4];
             [enc setBuffer:b_u_count offset:c_off atIndex:5];
             [enc setBuffer:b_y_d offset:0 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 63) / 64, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         }
         bar();
         {
@@ -3382,25 +3382,37 @@ struct Engine::Impl {
             }
         }
 
-        // Group (token, expert) pairs by expert and build BN=32 tile descriptors
-        std::vector<std::vector<int>> by(ne_lay);
+        // Zero-alloc flat counting sort into BN=64 tile descriptors (2x fewer tiles & 2x weight reuse!)
+        int cnt[N_EXPERT] = {}, start_off[N_EXPERT] = {}, cur_off[N_EXPERT] = {};
         float * wt = (float *) b_wt.contents;
         int32_t * rows = (int32_t *) b_rows.contents;
         int32_t * src  = (int32_t *) b_src.contents;
-        for (int i = 0; i < T * N_USED; ++i) {
-            if (top[i] >= 0) by[top[i]].push_back(i);
+        const int tot_slots = T * N_USED;
+        for (int i = 0; i < tot_slots; ++i) {
+            const int ex = top[i];
+            if (ex >= 0) cnt[ex]++;
             else { rows[i] = 0; wt[i] = 0.0f; }
         }
         struct Tile { int32_t ex, r0, ne, pad; };
         Tile * tiles = (Tile *) b_moe_tiles.contents;
         int r = 0, n_tiles = 0;
         for (int x = 0; x < ne_lay; ++x) {
-            const int cnt = (int) by[x].size();
-            if (cnt == 0) continue;
-            const int r_start = r;
-            for (int i : by[x]) { src[r] = i / N_USED; rows[i] = r; wt[i] = wts[i]; r++; }
-            for (int off = 0; off < cnt; off += 32) {
-                tiles[n_tiles++] = {x, r_start + off, std::min(32, cnt - off), 0};
+            const int c = cnt[x];
+            if (c == 0) continue;
+            start_off[x] = r;
+            cur_off[x]   = r;
+            for (int off = 0; off < c; off += 64) {
+                tiles[n_tiles++] = {x, r + off, std::min(64, c - off), 0};
+            }
+            r += c;
+        }
+        for (int i = 0; i < tot_slots; ++i) {
+            const int ex = top[i];
+            if (ex >= 0) {
+                const int rr = cur_off[ex]++;
+                src[rr]  = i / N_USED;
+                rows[i]  = rr;
+                wt[i]    = wts[i];
             }
         }
         st.hits += (uint64_t) r;
@@ -4093,11 +4105,19 @@ struct Engine::Impl {
                 }
             }
         };
+        auto maybe_split_enc = [&](int ord) {
+            // Refresh concurrent encoder every 4 visits on GPU-only decode/verify to avoid Apple Metal O(N^2) barrier tracking (~4ms saved!)
+            if (T <= 8 && !prof && use_concurrent && cpu_jobs.empty() && ((ord & 3) == 3)) {
+                [enc endEncoding];
+                enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            }
+        };
         int exec_ord = 0;
         std::vector<int> blocks;
         for (int il = 0; il < CORE_START; ++il) {
             layer(il, il, T, blocks, nullptr, -1);
-            maybe_ds_tap(exec_ord++, b_cur);
+            maybe_ds_tap(exec_ord, b_cur);
+            maybe_split_enc(exec_ord++);
         }
         copy(enc, b_cur, 0, b_prelude, 0, T * N_EMBD);
         bar();
@@ -4117,14 +4137,16 @@ struct Engine::Impl {
             for (int ip = CORE_START; ip < CORE_END; ++ip) {
                 const int il = pass == 0 ? ip : N_PHYS + (pass - 1) * (CORE_END - CORE_START) + (ip - CORE_START);
                 layer(il, ip, T, blocks, pass == 0 ? nullptr : &bank, bank_out);
-                maybe_ds_tap(exec_ord++, b_cur);
+                maybe_ds_tap(exec_ord, b_cur);
+                maybe_split_enc(exec_ord++);
             }
             if (cal_mode && pass == 0) append_fp16(b_cur, cal_p0);
             if (cal_mode && pass == 1) append_fp16(b_cur, cal_p1);
         }
         for (int il = CORE_END; il < N_PHYS; ++il) {
             layer(il, il, T, blocks, nullptr, -1);
-            maybe_ds_tap(exec_ord++, b_cur);
+            maybe_ds_tap(exec_ord, b_cur);
+            maybe_split_enc(exec_ord++);
         }
         tag("output_mix");
         {
@@ -5310,7 +5332,7 @@ struct Engine::Impl {
                     [e setBytes:&ag length:sizeof(ag) atIndex:0];
                     [e setBuffer:gu_b offset:0 atIndex:1]; [e setBuffer:b_x offset:0 atIndex:2];
                     [e setBuffer:b_ids offset:0 atIndex:3]; [e setBuffer:b_h_d offset:0 atIndex:4];
-                    [e dispatchThreadgroups:MTLSizeMake((N_FF + 7) / 8, 1, N_USED) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                    [e dispatchThreadgroups:MTLSizeMake((N_FF + 31) / 32, 1, N_USED) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 }
                 [e endEncoding]; [c commit]; [c waitUntilCompleted];
                 t_gu = (c.GPUEndTime - c.GPUStartTime) / R;
@@ -5331,7 +5353,7 @@ struct Engine::Impl {
                     [e setBytes:&ad length:sizeof(ad) atIndex:0];
                     [e setBuffer:dn_b offset:0 atIndex:1]; [e setBuffer:b_h_d offset:0 atIndex:2];
                     [e setBuffer:b_ids offset:0 atIndex:3]; [e setBuffer:b_y_d offset:0 atIndex:4];
-                    [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, N_USED) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                    [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 63) / 64, 1, N_USED) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                     [e setComputePipelineState:pipe_lit("ink_moe_reduce")];
                     [e setBytes:&ar length:sizeof(ar) atIndex:0];
                     [e setBuffer:b_y_d offset:0 atIndex:1]; [e setBuffer:b_wt offset:0 atIndex:2];
@@ -5357,7 +5379,7 @@ struct Engine::Impl {
                     [e setBuffer:dn_b offset:0 atIndex:1]; [e setBuffer:b_h_d offset:0 atIndex:2];
                     [e setBuffer:b_ids offset:0 atIndex:3]; [e setBuffer:b_wt offset:0 atIndex:4];
                     [e setBuffer:b_moe offset:0 atIndex:5];
-                    [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                    [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 }
                 [e endEncoding]; [c commit]; [c waitUntilCompleted];
                 t_dn_fus = (c.GPUEndTime - c.GPUStartTime) / R;
@@ -5383,13 +5405,13 @@ struct Engine::Impl {
                 id<MTLBuffer> y_pf = buf((size_t) n_pairs * N_EMBD * 4);
                 memcpy(x_pf.contents, x_ref.data(), 8 * N_EMBD * 4);
                 for (int t = 8; t < T_pf; ++t) memcpy((float *) x_pf.contents + (size_t) t * N_EMBD, x_ref.data() + (size_t)(t % 8) * N_EMBD, N_EMBD * 4);
-                // First verify exact correctness on 33 rows of expert 0 (1 full 32-tok tile + 1 tail 1-tok tile)
+                // First verify exact correctness on 65 rows of expert 0 (1 full 64-tok tile + 1 tail 1-tok tile)
                 struct Tile { int32_t ex, r0, ne, pad; };
                 int32_t * sp = (int32_t *) s_pf.contents;
                 Tile * tp = (Tile *) t_pf.contents;
-                for (int i = 0; i < 33; ++i) sp[i] = i % 8;
-                tp[0] = {0, 0, 32, 0};
-                tp[1] = {0, 32, 1, 0};
+                for (int i = 0; i < 65; ++i) sp[i] = i % 8;
+                tp[0] = {0, 0, 64, 0};
+                tp[1] = {0, 64, 1, 0};
                 {
                     id<MTLCommandBuffer> c = [queue commandBuffer];
                     id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
@@ -5411,18 +5433,18 @@ struct Engine::Impl {
                 }
                 const float * mh0 = (const float *) h_pf.contents;
                 const float * my0 = (const float *) y_pf.contents;
-                const float * my32 = my0 + 32 * N_EMBD; // row 32 also has src=0 -> must equal ref_y0!
-                double nhm = 0, nym0 = 0, nym32 = 0;
+                const float * my64 = my0 + 64 * N_EMBD; // row 64 also has src=0 -> must equal ref_y0!
+                double nhm = 0, nym0 = 0, nym64 = 0;
                 for (int i = 0; i < N_FF; ++i) { double d = mh0[i] - ref_h0[i]; nhm += d * d; }
-                for (int i = 0; i < N_EMBD; ++i) { double d0 = my0[i] - ref_y0[i], d32 = my32[i] - ref_y0[i]; nym0 += d0 * d0; nym32 += d32 * d32; }
+                for (int i = 0; i < N_EMBD; ++i) { double d0 = my0[i] - ref_y0[i], d64 = my64[i] - ref_y0[i]; nym0 += d0 * d0; nym64 += d64 * d64; }
                 const double rel_mh = sqrt(nhm / std::max(dh, 1e-30));
                 const double rel_my0 = sqrt(nym0 / std::max(dy, 1e-30));
-                const double rel_my32 = sqrt(nym32 / std::max(dy, 1e-30));
+                const double rel_my32 = sqrt(nym64 / std::max(dy, 1e-30));
 
-                // Now benchmark full T=1280 layer (240 tiles = 7680 pairs)
-                const int n_tiles = n_pairs / 32;
+                // Now benchmark full T=1280 layer (120 BN=64 tiles = 7680 pairs)
+                const int n_tiles = n_pairs / 64;
                 for (int i = 0; i < n_pairs; ++i) sp[i] = i % T_pf;
-                for (int ti = 0; ti < n_tiles; ++ti) tp[ti] = {ti % n_ex_test, ti * 32, 32, 0};
+                for (int ti = 0; ti < n_tiles; ++ti) tp[ti] = {ti % n_ex_test, ti * 64, 64, 0};
                 double t_pf_gu = 0, t_pf_dn = 0;
                 const int RP = 4;
                 {
@@ -5483,14 +5505,14 @@ struct Engine::Impl {
                     [e setBuffer:gu_b offset:0 atIndex:1]; [e setBuffer:xb offset:0 atIndex:2];
                     [e setBuffer:b_u_slots offset:0 atIndex:3]; [e setBuffer:b_u_mask offset:0 atIndex:4];
                     [e setBuffer:b_u_count offset:0 atIndex:5]; [e setBuffer:b_h_d offset:0 atIndex:6];
-                    [e dispatchThreadgroups:MTLSizeMake((N_FF + 7) / 8, 1, 3) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                    [e dispatchThreadgroups:MTLSizeMake((N_FF + 31) / 32, 1, 3) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                     struct { int32_t ne00, ne01, T; uint64_t nb01, stride; } ad = {N_FF, N_EMBD, 3, dn_nb, dn_st};
                     [e setComputePipelineState:pipe_lit(is_128 ? "ink_moe_dn_batch_q2l128" : "ink_moe_dn_batch_q2l64")];
                     [e setBytes:&ad length:sizeof(ad) atIndex:0];
                     [e setBuffer:dn_b offset:0 atIndex:1]; [e setBuffer:b_h_d offset:0 atIndex:2];
                     [e setBuffer:b_u_slots offset:0 atIndex:3]; [e setBuffer:b_u_mask offset:0 atIndex:4];
                     [e setBuffer:b_u_count offset:0 atIndex:5]; [e setBuffer:b_y_d offset:0 atIndex:6];
-                    [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, 3) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                    [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 63) / 64, 1, 3) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                     [e endEncoding]; [c commit]; [c waitUntilCompleted];
                 }
                 const float * yb = (const float *) b_y_d.contents;
@@ -5519,13 +5541,13 @@ struct Engine::Impl {
                         [e setBuffer:gu_b offset:0 atIndex:1]; [e setBuffer:xb offset:0 atIndex:2];
                         [e setBuffer:b_u_slots offset:0 atIndex:3]; [e setBuffer:b_u_mask offset:0 atIndex:4];
                         [e setBuffer:b_u_count offset:0 atIndex:5]; [e setBuffer:b_h_d offset:0 atIndex:6];
-                        [e dispatchThreadgroups:MTLSizeMake((N_FF + 7) / 8, 1, 8) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                        [e dispatchThreadgroups:MTLSizeMake((N_FF + 31) / 32, 1, 8) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                         [e setComputePipelineState:pipe_lit(is_128 ? "ink_moe_dn_batch_q2l128" : "ink_moe_dn_batch_q2l64")];
                         [e setBytes:&ad length:sizeof(ad) atIndex:0];
                         [e setBuffer:dn_b offset:0 atIndex:1]; [e setBuffer:b_h_d offset:0 atIndex:2];
                         [e setBuffer:b_u_slots offset:0 atIndex:3]; [e setBuffer:b_u_mask offset:0 atIndex:4];
                         [e setBuffer:b_u_count offset:0 atIndex:5]; [e setBuffer:b_y_d offset:0 atIndex:6];
-                        [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, 8) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                        [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 63) / 64, 1, 8) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                     }
                     [e endEncoding]; [c commit]; [c waitUntilCompleted];
                     if (mode == 0) tb1 = (c.GPUEndTime - c.GPUStartTime) / 15;
@@ -5595,13 +5617,13 @@ struct Engine::Impl {
                         [e setBytes:&ag length:sizeof(ag) atIndex:0];
                         [e setBuffer:gu_b offset:0 atIndex:1]; [e setBuffer:b_x offset:0 atIndex:2];
                         [e setBuffer:b_ids offset:0 atIndex:3]; [e setBuffer:b_h_d offset:0 atIndex:4];
-                        [e dispatchThreadgroups:MTLSizeMake((N_FF + 7) / 8, 1, ge) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                        [e dispatchThreadgroups:MTLSizeMake((N_FF + 31) / 32, 1, ge) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         [e setComputePipelineState:pipe_lit(is_128 ? "ink_moe_dn_q2l128" : "ink_moe_dn_q2l64")];
                         [e setBytes:&ad length:sizeof(ad) atIndex:0];
                         [e setBuffer:dn_b offset:0 atIndex:1]; [e setBuffer:b_h_d offset:0 atIndex:2];
                         [e setBuffer:b_ids offset:0 atIndex:3]; [e setBuffer:b_y_d offset:0 atIndex:4];
-                        [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 15) / 16, 1, ge) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                        [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 63) / 64, 1, ge) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                         if (ce > 0) {
                             [e endEncoding]; [c encodeWaitForEvent:ev_cpu value:sq];
                             e = [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -5659,7 +5681,7 @@ struct Engine::Impl {
                 b_shrt_vr      = buf((size_t) shrt_rank * N_EMBD * 2);
                 b_shrt_ur      = buf((size_t) n_vocab_pad * shrt_rank);
                 b_shrt_usc     = buf((size_t) n_vocab_pad * 2);
-                b_shrt_z       = buf(8 * 128 * 2);
+                b_shrt_z       = buf(8 * 128 * 4);
                 b_shrt_cand_sc = buf((size_t) 8 * 16384 * 4);
                 b_shrt_cand_id = buf((size_t) 8 * 16384 * 4);
                 b_shrt_cands   = buf((size_t) 8 * shrt_k * 4);
