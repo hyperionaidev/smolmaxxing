@@ -161,46 +161,55 @@ struct SectionEntry {
 static_assert(sizeof(SectionEntry) == 24, "SectionEntry size");
 
 // ------------------------------------------------------------------ Optional Section Payloads
+// Byte-identical to ink_spec::ShrtHeader / VcfgSection / DrftHeader so standalone .bin files
+// (INK_SHRT_PATH) and embedded .inkpack sections (via ink-repack attach) share one exact ABI!
+
 // SHRT: 2-stage LM-head shortlist (Activation-Weighted SVD or Cluster)
-struct ShrtHeader {
+struct alignas(8) ShrtHeader {
+    uint32_t magic;        // TAG_SHRT
+    uint32_t version;      // 1
     uint32_t mode;         // 1 = SVD_Q8, 2 = SVD_Q4, 3 = CLUSTER
-    uint32_t rank;         // R (64..128) or n_clusters
+    uint32_t rank;         // R (multiple of 32, e.g. 64, 96, 128) or n_clusters
+    uint32_t n_embd;       // 2304
+    uint32_t n_vocab;      // 200058
+    uint32_t n_vocab_pad;  // multiple of 64 (e.g. 200064 or 201024)
     uint32_t default_K;    // candidate rows scored in Stage 2 (2048..4096)
-    uint32_t n_vocab_pad;  // 201024
-    uint32_t flags;
-    uint32_t pad0;
-    uint64_t v_off;        // relative to SHRT start: V_R [R x N_EMBD] FP16
+    uint64_t v_off;        // relative to SHRT start: V_R [R x n_embd] FP16 (64B-aligned)
     uint64_t u_off;        // relative to SHRT start: U_R [n_vocab_pad x R] int8 (64B-aligned)
-    uint64_t uscale_off;   // relative to SHRT start: U_scale [n_vocab_pad] FP16
-    uint64_t extra_off;    // optional cluster offsets / row_to_tok if mode == 3
-    uint64_t extra_size;
+    uint64_t u_sc_off;     // relative to SHRT start: U_scale [n_vocab_pad] FP16 (64B-aligned)
+    uint64_t aux_off;      // optional extra table (e.g. mean bias or cluster map)
 };
 static_assert(sizeof(ShrtHeader) == 64, "ShrtHeader must be 64 bytes");
 
 // VCFG: Per-visit routing & skip budgets across all 48 logical layer visits
-struct VcfgSection {
-    uint8_t topk[MAX_SLOT];       // 1..8
-    uint8_t min_k[MAX_SLOT];      // 1..8
-    uint8_t skip_flags[MAX_SLOT]; // bit0 = skip MoE, bit1 = skip visit
-    uint8_t pad[MAX_SLOT];
-    float   top_p[MAX_SLOT];      // 0 = disabled, (0,1) = nucleus mass
-    float   prob_tau[MAX_SLOT];   // 0 = disabled, >0 = relative threshold
+struct alignas(8) VcfgSection {
+    uint32_t magic;               // TAG_VCFG
+    uint32_t version;             // 1
+    uint32_t n_visits;            // 48
+    uint32_t flags;               // bit0 = res_top_p
+    uint8_t  topk[MAX_SLOT];      // 0 = default (8), else 1..8
+    uint8_t  min_k[MAX_SLOT];     // 0 = default, else 1..8
+    uint8_t  skip_flags[MAX_SLOT];// bit0 = skip MoE, bit1 = skip visit
+    uint8_t  reserved[MAX_SLOT];
+    float    top_p[MAX_SLOT];     // 0 = disabled, (0,1] = nucleus mass
+    float    prob_tau[MAX_SLOT];  // 0 = disabled, >0 = relative threshold
 };
-static_assert(sizeof(VcfgSection) == 576, "VcfgSection must be 576 bytes");
+static_assert(sizeof(VcfgSection) == 592, "VcfgSection must be 592 bytes");
 
 // DRFT: Calibrated lossless drafter weights
-struct DrftHeader {
-    uint32_t mode;         // 1 = EAGLE_LINEAR_MLP, 2 = PRELUDE_BRIDGE, 3 = PASS0_BRIDGE
-    uint32_t dtype;        // ggml_type of adapter weights
-    uint32_t in_dim;
-    uint32_t hid_dim;
-    uint32_t out_dim;
-    uint32_t n_layers;
-    uint32_t flags;
-    uint32_t pad0;
-    uint64_t payload_off;  // relative to DRFT start
-    uint64_t payload_size;
-    uint64_t reserved[2];
+struct alignas(8) DrftHeader {
+    uint32_t magic;        // TAG_DRFT
+    uint32_t version;      // 1
+    uint32_t mode;         // 1 = EAGLE0_LIN, 2 = EAGLE0_MLP, 3 = PRELUDE_BRG, 4 = PASS0_BRG, 5 = PASS1_BRG
+    uint32_t dtype;        // 1 = F16, 2 = Q8_0, 3 = Q4_0
+    uint32_t in_dim;       // e.g. 4608 or 2304
+    uint32_t hid_dim;      // 0 for linear, else MLP hidden dim
+    uint32_t out_dim;      // 2304
+    uint32_t flags;        // bit0 = has_bias, bit1 = residual_from_h0, bit2 = use_shrt_only
+    uint64_t w0_off;       // relative to DRFT start
+    uint64_t b0_off;       // optional F32 bias offset (0 if none)
+    uint64_t w1_off;       // optional second weight
+    uint64_t w2_off;       // optional third weight
 };
 static_assert(sizeof(DrftHeader) == 64, "DrftHeader must be 64 bytes");
 

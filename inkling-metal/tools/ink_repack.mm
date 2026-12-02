@@ -540,6 +540,7 @@ static int cmd_pack(int argc, char ** argv) {
             "  --dn-dtype q2l64|q2l128|mixed  (default q2l64)\n"
             "  --n-ff N                 (default 1152; multiple of 128 e.g. 1024/896 for per-expert neuron pruning)\n"
             "  --awq-alpha F|auto       (default 0.50; 0 disables AWQ; auto grid-searches optimal alpha per layer)\n"
+            "  --awq-lm 0|1             (default 0: keeps output_norm basis exact for SHRT & DSpark; still uses ggml imatrix!)\n"
             "  --attn-dtype q4_k|q4_0   (default q4_k)\n"
             "  --core-attn-dtype q4_k|q3_k|q4_0 (default q4_k)\n"
             "  --router-dtype q8_0|f16  (default q8_0)\n"
@@ -561,6 +562,7 @@ static int cmd_pack(int argc, char ** argv) {
     std::string lm_dt_str = "q3_k";
     float awq_alpha = 0.50f;
     bool awq_auto = false;
+    bool awq_lm = false; // default false: keep output_norm basis untouched for SHRT SVD & DSpark compatibility!
     int target_n_ff = 1152;
     bool fuse_qgr = true;
     int n_threads = 4;
@@ -585,6 +587,7 @@ static int cmd_pack(int argc, char ** argv) {
             if (v == "auto") { awq_auto = true; awq_alpha = 0.50f; }
             else { awq_auto = false; awq_alpha = (float) atof(v.c_str()); }
         }
+        else if (a == "--awq-lm" && i + 1 < argc)          awq_lm           = atoi(argv[++i]) != 0;
         else if (a == "--attn-dtype" && i + 1 < argc)      attn_dt_str      = argv[++i];
         else if (a == "--core-attn-dtype" && i + 1 < argc) core_attn_dt_str = argv[++i];
         else if (a == "--router-dtype" && i + 1 < argc)    router_dt_str    = argv[++i];
@@ -731,7 +734,7 @@ static int cmd_pack(int argc, char ** argv) {
             awq_f[ip] = compute_awq_scales(&cal.ffn_in_sq[(size_t) ip * 2304], cal.ffn_in_cnt[ip], 2304, awq_alpha);
         }
     }
-    auto awq_o = compute_awq_scales(cal.out_in_sq.data(), cal.out_in_cnt, 2304, awq_alpha);
+    auto awq_o = compute_awq_scales(cal.out_in_sq.data(), cal.out_in_cnt, 2304, awq_lm ? awq_alpha : 0.0f);
 
     const ggml_type attn_dt      = parse_dense_dtype(attn_dt_str);
     const ggml_type core_attn_dt = parse_dense_dtype(core_attn_dt_str);
