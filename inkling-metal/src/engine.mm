@@ -7,6 +7,7 @@
 
 #include "engine.h"
 #include "calib_data.h"
+#include "inkpack.h"
 #include "cpu_hybrid.h"
 #include "inkpack.h"
 #include "inkpack_spec.h"
@@ -70,6 +71,7 @@ struct Group {
     id<MTLBuffer> gu_bank = nil, dn_bank = nil;  // slot s: gu_bank + s*gu_bytes, dn_bank + s*dn_bytes
     int next_run = 0;                            // where the next contiguous prefill run starts
     int core_fill = 0;                           // prefill: pinned core slots [0..core_fill) survive cyclic passes
+    int warm_core_fill = 0;                      // pre-warmed core slots preserved across reset()
     std::unique_ptr<std::atomic<int>[]> pending; // per slot: reads in flight
     std::list<int> lru;
     std::vector<std::list<int>::iterator> pos;
@@ -1807,9 +1809,11 @@ struct Engine::Impl {
         const bool attn_q4      = getenv("INK_ATTN_Q4")      && atoi(getenv("INK_ATTN_Q4"))      != 0;
         const bool attn_q4k     = getenv("INK_ATTN_Q4K")     && atoi(getenv("INK_ATTN_Q4K"))     != 0;
         const bool attn_q5k     = getenv("INK_ATTN_Q5K")     && atoi(getenv("INK_ATTN_Q5K"))     != 0;
-        const bool attn_q6k     = getenv("INK_ATTN_Q6K")     && atoi(getenv("INK_ATTN_Q6K"))     != 0;
-        const bool attn_mix     = getenv("INK_ATTN_MIX")     && atoi(getenv("INK_ATTN_MIX"))     != 0;
-        const bool ctrl_f16     = getenv("INK_CTRL_FP16")    && atoi(getenv("INK_CTRL_FP16"))    != 0;
+        const bool attn_q6k      = getenv("INK_ATTN_Q6K")      && atoi(getenv("INK_ATTN_Q6K"))      != 0;
+        const bool attn_mix      = getenv("INK_ATTN_MIX")      && atoi(getenv("INK_ATTN_MIX"))      != 0;
+        const bool core_attn_q3k = getenv("INK_CORE_ATTN_Q3K") && atoi(getenv("INK_CORE_ATTN_Q3K")) != 0;
+        const bool router_q8     = getenv("INK_ROUTER_Q8")     && atoi(getenv("INK_ROUTER_Q8"))     != 0;
+        const bool ctrl_f16      = getenv("INK_CTRL_FP16")     && atoi(getenv("INK_CTRL_FP16"))     != 0;
         const bool ctrl_q8      = getenv("INK_CTRL_Q8")      && atoi(getenv("INK_CTRL_Q8"))      != 0;
         const bool ctrl_up_fp16 = getenv("INK_CTRL_UP_FP16") && atoi(getenv("INK_CTRL_UP_FP16")) != 0;
         const bool lm_q4        = getenv("INK_LM_Q4")        && atoi(getenv("INK_LM_Q4"))        != 0;
@@ -1856,8 +1860,12 @@ struct Engine::Impl {
             int conv = 0;
             ggml_type dst_t = t->type;
             const int64_t blk_align = (attn_target == GGML_TYPE_Q4_0) ? 32 : 256;
-            if ((attn_q4 || attn_q4k || attn_q5k || attn_q6k || (attn_mix && is_core_blk)) && is_attn_proj && (t->ne[0] % blk_align == 0)) {
+            if (core_attn_q3k && is_core_blk && is_attn_proj && (t->ne[0] % 256 == 0)) {
+                conv = 2; w.type = GGML_TYPE_Q3_K; dst_t = GGML_TYPE_Q3_K;
+            } else if ((attn_q4 || attn_q4k || attn_q5k || attn_q6k || (attn_mix && is_core_blk)) && is_attn_proj && (t->ne[0] % blk_align == 0)) {
                 conv = 2; w.type = attn_target; dst_t = attn_target;
+            } else if (router_q8 && is_router && (t->ne[0] % 32 == 0)) {
+                conv = 2; w.type = GGML_TYPE_Q8_0; dst_t = GGML_TYPE_Q8_0;
             } else if (!ctrl_f16 && !(ctrl_up_fp16 && is_ctrl_up) && (ctrl_q8 || attn_q4 || attn_q4k || attn_q5k || attn_q6k || attn_mix) && is_ctrl && (t->ne[0] % 32 == 0)) {
                 const ggml_type ct = ctrl_q8 ? GGML_TYPE_Q8_0 : ((!ctrl_up_fp16 && attn_target != GGML_TYPE_Q4_0 && (t->ne[0] % 256 == 0)) ? attn_target : GGML_TYPE_Q4_0);
                 conv = 2; w.type = ct; dst_t = ct;
@@ -2167,6 +2175,8 @@ struct Engine::Impl {
             }
             int32_t * tbl = (int32_t *) b_slot_tbl.contents;
             for (int i = 0; i < N_PHYS * N_EXPERT; ++i) tbl[i] = -1;
+            init_emap_mask(pb);
+            warm_cache_from_calib();
         }
         if (const char * sm = getenv("INK_SKIP_MOE_MASK"))   skip_moe_mask   = strtoull(sm, nullptr, 0);
         if (const char * sv = getenv("INK_SKIP_VISIT_MASK")) skip_visit_mask = strtoull(sv, nullptr, 0);
@@ -2177,6 +2187,200 @@ struct Engine::Impl {
         return true;
     }
 
+    // Startup sequential pre-warm of dynamic expert cache from calib_4096.bin (INK_WARM_CALIB=/path/to/calib.bin)
+    // Prioritizes 3x-visited Core experts into pinned slots [0..keep) first, then hottest Prelude/Coda experts.
+    void warm_cache_from_calib() {
+        const char * cal_path = getenv("INK_WARM_CALIB");
+        if (!cal_path || !cal_path[0]) return;
+        CalibData cal;
+        if (!cal.load(cal_path)) {
+            fprintf(stderr, "ink: INK_WARM_CALIB load failed: %s\n", cal_path);
+            return;
+        }
+        const bool core_only = getenv("INK_WARM_CORE_ONLY") && atoi(getenv("INK_WARM_CORE_ONLY")) != 0;
+        const double t0 = now_s();
+
+        // Normalize per-layer expert energy so each layer is comparable; weight Core layers by 3.0x (3 loop visits!)
+        double layer_tot[N_PHYS] = {};
+        for (int ip = 0; ip < N_PHYS; ++ip) {
+            for (int e = 0; e < N_EXPERT; ++e) layer_tot[ip] += cal.exp_energy[(size_t) ip * N_EXPERT + e] + 1e-12;
+        }
+
+        struct Cand { int ip; int ex; bool is_core; double score; };
+        std::vector<IOPool::Job> jobs;
+        const size_t piece = 1u << 20;
+        auto add_chunked = [&](uint64_t off, size_t len, uint8_t * dst) {
+            for (size_t d = 0; d < len; d += piece)
+                jobs.push_back({fd, off + d, std::min(piece, len - d), dst + d, nullptr});
+        };
+
+        int tot_warm = 0, core_warm = 0, edge_warm = 0;
+        size_t tot_bytes = 0;
+
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            Group & gr = groups[gi];
+            std::vector<Cand> cands;
+            double max_sc = 1e-12;
+            for (int ip = 0; ip < N_PHYS; ++ip) {
+                if (L[ip].ex.group != (int) gi) continue;
+                const bool is_core = (ip >= CORE_START && ip < CORE_END);
+                if (core_only && !is_core) continue;
+                const double vw = is_core ? (double) N_PASSES : 1.0;
+                for (int ex = 0; ex < N_EXPERT; ++ex) {
+                    if (!emap_mask.empty() && !emap_mask[ip * N_EXPERT + ex]) continue;
+                    const double sc = vw * ((cal.exp_energy[(size_t) ip * N_EXPERT + ex] + 1e-12) / layer_tot[ip]);
+                    if (sc > max_sc) max_sc = sc;
+                    cands.push_back({ip, ex, is_core, sc});
+                }
+            }
+            if (cands.empty()) continue;
+
+            // Core experts first (descending score), then Prelude/Coda (descending score)
+            std::sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) {
+                if (a.is_core != b.is_core) return a.is_core > b.is_core;
+                return a.score > b.score;
+            });
+            const int n_take = std::min((int) cands.size(), gr.n_slots);
+            cands.resize(n_take);
+
+            // Re-order within [core] and [edge] by (ip, ex) ascending so contiguous expert runs coalesce into large sequential NVMe reads!
+            auto core_end = std::partition_point(cands.begin(), cands.end(), [](const Cand & c) { return c.is_core; });
+            auto by_off = [](const Cand & a, const Cand & b) { return a.ip != b.ip ? a.ip < b.ip : a.ex < b.ex; };
+            std::sort(cands.begin(), core_end, by_off);
+            std::sort(core_end, cands.end(), by_off);
+
+            const int n_core_grp = (int)(core_end - cands.begin());
+            const bool use_pin = gr.n_slots >= 2 * N_EXPERT;
+            const int scratch_sz = gr.n_slots >= 3 * N_EXPERT ? 2 * N_EXPERT : N_EXPERT;
+            const int keep = use_pin ? gr.n_slots - scratch_sz : 0;
+            gr.warm_core_fill = std::min(n_core_grp, keep);
+            gr.core_fill = gr.warm_core_fill;
+
+            int run_ip = -1, run_ex = -1, run_s = -1, run_n = 0;
+            auto flush_run = [&]() {
+                if (run_n <= 0) return;
+                const ExpertSrc & e = L[run_ip].ex;
+                add_chunked(e.gu_off + (uint64_t) run_ex * e.gu_bytes, (size_t) run_n * e.gu_bytes,
+                            (uint8_t *) gr.gu_bank.contents + (size_t) run_s * gr.gu_bytes);
+                add_chunked(e.dn_off + (uint64_t) run_ex * e.dn_bytes, (size_t) run_n * e.dn_bytes,
+                            (uint8_t *) gr.dn_bank.contents + (size_t) run_s * gr.dn_bytes);
+                run_n = 0;
+            };
+
+            for (int s = 0; s < n_take; ++s) {
+                const Cand & c = cands[s];
+                const int64_t key = (int64_t) c.ip * N_EXPERT + c.ex;
+                gr.key_of[s] = key;
+                gr.slot_of[key] = s;
+                const float init_sc = (float)(1.0 + 4.0 * (c.score / max_sc));
+                cache_insert(gr, s, c.ip, true, init_sc);
+                const bool cont = (run_n > 0 && c.ip == run_ip && c.ex == run_ex + run_n && s == run_s + run_n);
+                if (!cont) { flush_run(); run_ip = c.ip; run_ex = c.ex; run_s = s; }
+                run_n++;
+                tot_warm++;
+                if (c.is_core) core_warm++; else edge_warm++;
+                tot_bytes += gr.stride;
+            }
+            flush_run();
+        }
+
+        // Single sorted sequential NVMe sweep across the file (~1.5-2.5 GB/s!)
+        std::sort(jobs.begin(), jobs.end(), [](const IOPool::Job & a, const IOPool::Job & b) { return a.off < b.off; });
+        if (!io.run_all(jobs)) {
+            fprintf(stderr, "ink: INK_WARM_CALIB I/O failed\n");
+            return;
+        }
+        sync_slot_table();
+        const double dt = now_s() - t0;
+        fprintf(stderr, "ink: warmed %d/%d experts (%.1f MiB, core=%d/1536, pre/coda=%d/1536) from %s in %.2f s (%.0f MB/s)\n",
+                tot_warm, N_PHYS * N_EXPERT, tot_bytes / 1048576.0, core_warm, edge_warm,
+                cal_path, dt, (tot_bytes / 1e6) / std::max(dt, 1e-6));
+    }
+
+    // Optional expert pruning mask for GGUF A/B diagnostics (INK_EMAP_PACK or INK_PRUNE_CALIB + INK_PRUNE_BUDGET)
+    std::vector<uint8_t> emap_mask;
+    void init_emap_mask(float * pb) {
+        const char * emap_path = getenv("INK_EMAP_PACK");
+        const char * cal_path  = getenv("INK_PRUNE_CALIB");
+        const char * bud_str   = getenv("INK_PRUNE_BUDGET");
+        if (emap_path && emap_path[0]) {
+            int pfd = ::open(emap_path, O_RDONLY);
+            if (pfd < 0) { fprintf(stderr, "ink: INK_EMAP_PACK open failed: %s\n", emap_path); return; }
+            inkpack::InkPackHeader hdr = {};
+            if (pread(pfd, &hdr, sizeof(hdr), 0) == (ssize_t) sizeof(hdr) && hdr.magic == inkpack::MAGIC && hdr.n_sections > 0) {
+                std::vector<inkpack::SectionEntry> secs(hdr.n_sections);
+                if (pread(pfd, secs.data(), secs.size() * sizeof(inkpack::SectionEntry), (off_t) hdr.sec_dir_off) == (ssize_t)(secs.size() * sizeof(inkpack::SectionEntry))) {
+                    for (const auto & se : secs) {
+                        if (se.tag == inkpack::TAG_EMAP && se.size >= sizeof(inkpack::EmapSection)) {
+                            inkpack::EmapSection em = {};
+                            if (pread(pfd, &em, sizeof(em), (off_t) se.off) == (ssize_t) sizeof(em)) {
+                                emap_mask.assign(N_PHYS * N_EXPERT, 0);
+                                for (int ip = 0; ip < N_PHYS; ++ip) {
+                                    for (int k = 0; k < N_EXPERT; ++k) {
+                                        int16_t oe = em.orig_id[ip][k];
+                                        if (oe >= 0 && oe < N_EXPERT) emap_mask[ip * N_EXPERT + oe] = 1;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            ::close(pfd);
+        } else if (cal_path && cal_path[0] && bud_str && atoi(bud_str) > 0) {
+            CalibData cal;
+            if (!cal.load(cal_path)) { fprintf(stderr, "ink: INK_PRUNE_CALIB load failed: %s\n", cal_path); return; }
+            const int budget = std::min(N_PHYS * N_EXPERT, std::max(N_PHYS * N_USED, atoi(bud_str)));
+            const int min_ne = getenv("INK_PRUNE_MIN") ? std::max(N_USED, atoi(getenv("INK_PRUNE_MIN"))) : 40;
+            const int fixed_ne = getenv("INK_PRUNE_FIXED") ? atoi(getenv("INK_PRUNE_FIXED")) : 0;
+            int ne[N_PHYS];
+            std::vector<int> ord[N_PHYS];
+            std::vector<double> norm_imp[N_PHYS];
+            for (int ip = 0; ip < N_PHYS; ++ip) {
+                ord[ip].resize(N_EXPERT);
+                double tot = 0.0;
+                for (int e = 0; e < N_EXPERT; ++e) { ord[ip][e] = e; tot += cal.exp_energy[(size_t) ip * N_EXPERT + e] + 1e-12; }
+                std::sort(ord[ip].begin(), ord[ip].end(), [&](int a, int b) {
+                    return cal.exp_energy[(size_t) ip * N_EXPERT + a] > cal.exp_energy[(size_t) ip * N_EXPERT + b];
+                });
+                norm_imp[ip].resize(N_EXPERT);
+                for (int k = 0; k < N_EXPERT; ++k) norm_imp[ip][k] = (cal.exp_energy[(size_t) ip * N_EXPERT + ord[ip][k]] + 1e-12) / tot;
+                ne[ip] = fixed_ne > 0 ? std::min(N_EXPERT, fixed_ne) : std::min(N_EXPERT, min_ne);
+            }
+            if (fixed_ne == 0) {
+                int used = 0; for (int ip = 0; ip < N_PHYS; ++ip) used += ne[ip];
+                while (used < budget) {
+                    int best_l = -1; double best_s = -1.0;
+                    for (int ip = 0; ip < N_PHYS; ++ip) {
+                        if (ne[ip] >= N_EXPERT) continue;
+                        double lw = (ip < CORE_START || ip >= CORE_END) ? 1.15 : 1.00;
+                        double s = lw * norm_imp[ip][ne[ip]];
+                        if (s > best_s) { best_s = s; best_l = ip; }
+                    }
+                    if (best_l < 0) break;
+                    ne[best_l]++; used++;
+                }
+            }
+            emap_mask.assign(N_PHYS * N_EXPERT, 0);
+            for (int ip = 0; ip < N_PHYS; ++ip)
+                for (int k = 0; k < ne[ip]; ++k) emap_mask[ip * N_EXPERT + ord[ip][k]] = 1;
+        }
+        if (!emap_mask.empty()) {
+            int tot = 0, l0 = 0, core_tot = 0;
+            for (int ip = 0; ip < N_PHYS; ++ip) {
+                int lc = 0;
+                for (int e = 0; e < N_EXPERT; ++e) {
+                    if (emap_mask[ip * N_EXPERT + e]) lc++;
+                    else if (pb) pb[ip * N_EXPERT + e] = -1e20f;
+                }
+                tot += lc; if (ip == 0) l0 = lc; if (ip >= CORE_START && ip < CORE_END) core_tot += lc;
+            }
+            fprintf(stderr, "ink: EMAP pruning mask active: %d/%d experts kept (L00=%d, core_avg=%.1f)\n",
+                    tot, N_PHYS * N_EXPERT, l0, core_tot / 12.0);
+        }
+    }
+
     void reset() {
         n_past = 0;
         ds_pos = 0;
@@ -2185,7 +2389,7 @@ struct Engine::Impl {
         ds_pend_pos0 = 0;
         ds_pend_stride = 0;
         memset(hist.contents, 0, hist.length);
-        for (auto & gr : groups) gr.core_fill = 0;
+        for (auto & gr : groups) gr.core_fill = gr.warm_core_fill;
         for (int i = 0; i < N_PHYS; ++i) prev_top0[i] = -1;
         memset(last_lm_wait_s, 0, sizeof(last_lm_wait_s));
     }
@@ -4141,7 +4345,8 @@ struct Engine::Impl {
             float prob[N_EXPERT], sel[N_EXPERT]; int order[N_EXPERT];
             for (int x = 0; x < N_EXPERT; ++x) {
                 prob[x] = 1.0f / (1.0f + expf(-lg[x]));
-                sel[x] = (!allowed.empty() && !allowed[x]) ? -1e30f : (prob[x] + (bias ? bias[x] : 0.0f));
+                const bool masked = (!allowed.empty() && !allowed[x]) || (!emap_mask.empty() && !emap_mask[ip * N_EXPERT + x]);
+                sel[x] = masked ? -1e30f : (prob[x] + (bias ? bias[x] : 0.0f));
                 if (T == 1 && cache_prior > 0.0f) {
                     auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + x);
                     if (it != gr.slot_of.end() && gr.pending[it->second].load() == 0) sel[x] += cache_prior;

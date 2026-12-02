@@ -27,6 +27,7 @@
 #include <fstream>
 #include <map>
 #include <numeric>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -546,6 +547,18 @@ static void convert_q2_0_expert_to_q2l64(const uint8_t * src, int nrows, int nco
     }
 }
 
+struct SrcTensor {
+    std::string name;
+    ggml_type type;
+    int64_t ne[4];
+    uint64_t foff;
+    size_t nbytes;
+};
+
+static std::string bn(int il, const std::string & s) {
+    return "blk." + std::to_string(il) + "." + s;
+}
+
 // ------------------------------------------------------------------ Subcommand 3: pack
 static int cmd_pack(int argc, char ** argv) {
     if (argc < 5) {
@@ -683,15 +696,10 @@ static int cmd_pack(int argc, char ** argv) {
     }
 
     const uint64_t data_off = gguf_get_data_offset(g);
-    struct SrcTensor {
-        ggml_type type;
-        int64_t ne[4];
-        uint64_t foff;
-        size_t nbytes;
-    };
     std::map<std::string, SrcTensor> src_map;
     for (ggml_tensor * t = ggml_get_first_tensor(meta); t; t = ggml_get_next_tensor(meta, t)) {
         SrcTensor st;
+        st.name   = t->name;
         st.type   = t->type;
         for (int d = 0; d < 4; ++d) st.ne[d] = t->ne[d];
         st.foff   = data_off + gguf_get_tensor_offset(g, gguf_find_tensor(g, t->name));
@@ -708,7 +716,6 @@ static int cmd_pack(int argc, char ** argv) {
 
     // Pre-compute AWQ scales per layer & output
     std::vector<std::vector<float>> awq_q(24), awq_k(24), awq_v(24), awq_f(24);
-    auto bn = [](int il, const std::string & s) { return "blk." + std::to_string(il) + "." + s; };
     for (int ip = 0; ip < 24; ++ip) {
         awq_q[ip] = compute_awq_scales(&cal.attn_q_sq[(size_t) ip * 2304], cal.attn_q_cnt[ip], 2304, awq_dense);
         awq_k[ip] = swa[ip] ? awq_q[ip] : compute_awq_scales(&cal.attn_k_sq[(size_t) ip * 2304], cal.attn_k_cnt[ip], 2304, awq_dense);
@@ -1339,16 +1346,866 @@ static int cmd_attach(int argc, char ** argv) {
     return 0;
 }
 
+// ------------------------------------------------------------------ Subcommand 5: verify-moe
+// Fast (~3s on M1) diagnostic separating:
+//   (A) Static expert pruning error (GGUF-EMAP vs GGUF-Full)
+//   (B) Exact PACK.inkpack bytes error (router + AWQ + gate_up + down read back from disk)
+//   (C) gate_up vs down error split, plus candidate zero-LUT quantizer ablations (Q2L128/Q2L64/Q2K128/Q2L32/Q3L64)
+static inline float vm_situ(float g, float u, float beta, float lambda) {
+    return beta * tanhf(g / beta) * (1.0f / (1.0f + expf(-g))) * lambda * tanhf(u / lambda);
+}
+
+// Simulate zero-LUT linear N-bit block quantization (n_levels = 4 for 2-bit, 8 for 3-bit) with block size B
+static void sim_quant_linear_row(const float * src, int n, int B, int n_levels, float * dst) {
+    const float inv_max = 1.0f / (float)(n_levels - 1);
+    for (int i = 0; i < n; i += B) {
+        float mn = src[i], mx = src[i];
+        for (int j = 1; j < B; ++j) {
+            if (src[i + j] < mn) mn = src[i + j];
+            if (src[i + j] > mx) mx = src[i + j];
+        }
+        float d = (mx - mn) * inv_max;
+        float m = mn;
+        if (d > 1e-30f) {
+            for (int it = 0; it < 2; ++it) {
+                double sq = 0, sq2 = 0, sw = 0, sqw = 0;
+                const float inv_d = 1.0f / d;
+                for (int j = 0; j < B; ++j) {
+                    int q = (int) lrintf((src[i + j] - m) * inv_d);
+                    if (q < 0) q = 0; else if (q >= n_levels) q = n_levels - 1;
+                    sq += q; sq2 += (double)q * q; sw += src[i + j]; sqw += (double)q * src[i + j];
+                }
+                double det = (double)B * sq2 - sq * sq;
+                if (det > 1e-12) {
+                    float nd = (float)(((double)B * sqw - sq * sw) / det);
+                    float nm = (float)((sw - nd * sq) / (double)B);
+                    if (nd > 1e-30f) { d = nd; m = nm; }
+                }
+            }
+        }
+        const float dh = inkpack::fp16_bits_to_f32(inkpack::f32_to_fp16_bits(d));
+        const float mh = inkpack::fp16_bits_to_f32(inkpack::f32_to_fp16_bits(m));
+        const float inv_dh = dh > 1e-30f ? 1.0f / dh : 0.0f;
+        for (int j = 0; j < B; ++j) {
+            int q = dh > 1e-30f ? (int) lrintf((src[i + j] - mh) * inv_dh) : 0;
+            if (q < 0) q = 0; else if (q >= n_levels) q = n_levels - 1;
+            dst[i + j] = dh * (float) q + mh;
+        }
+    }
+}
+
+// Simulate zero-LUT Q2K128 (40 B / 128 w = 2.50 bpw): FP16 superblock (D, M) + 4x 4-bit (sc, mn) sub-scales per 32 weights
+static void sim_quant_q2k128_row(const float * src, int n, float * dst) {
+    for (int i = 0; i < n; i += 128) {
+        float sub_d[4], sub_m[4];
+        float max_d = 0.0f, max_neg_m = 0.0f;
+        for (int s = 0; s < 4; ++s) {
+            const float * p = src + i + s * 32;
+            float mn = p[0], mx = p[0];
+            for (int j = 1; j < 32; ++j) { if (p[j] < mn) mn = p[j]; if (p[j] > mx) mx = p[j]; }
+            sub_d[s] = (mx - mn) / 3.0f;
+            sub_m[s] = -mn; // store -min >= 0 (if mn > 0, clamp to 0 and let d cover)
+            if (sub_m[s] < 0.0f) { sub_m[s] = 0.0f; sub_d[s] = mx / 3.0f; }
+            if (sub_d[s] > max_d) max_d = sub_d[s];
+            if (sub_m[s] > max_neg_m) max_neg_m = sub_m[s];
+        }
+        const float D = inkpack::fp16_bits_to_f32(inkpack::f32_to_fp16_bits(max_d / 15.0f));
+        const float M = inkpack::fp16_bits_to_f32(inkpack::f32_to_fp16_bits(max_neg_m / 15.0f));
+        for (int s = 0; s < 4; ++s) {
+            int qs_d = D > 1e-30f ? std::min(15, std::max(0, (int) lrintf(sub_d[s] / D))) : 0;
+            int qs_m = M > 1e-30f ? std::min(15, std::max(0, (int) lrintf(sub_m[s] / M))) : 0;
+            const float dl = D * (float) qs_d;
+            const float ml = -M * (float) qs_m;
+            const float inv_dl = dl > 1e-30f ? 1.0f / dl : 0.0f;
+            const float * p = src + i + s * 32;
+            float * o = dst + i + s * 32;
+            for (int j = 0; j < 32; ++j) {
+                int q = dl > 1e-30f ? std::min(3, std::max(0, (int) lrintf((p[j] - ml) * inv_dl))) : 0;
+                o[j] = dl * (float) q + ml;
+            }
+        }
+    }
+}
+
+static int cmd_verify_moe(int argc, char ** argv) {
+    if (argc < 5) {
+        fprintf(stderr, "usage: ink-repack verify-moe MODEL.gguf CALIB.bin PACK.inkpack [--tokens 16]\n");
+        return 1;
+    }
+    const std::string gguf_path  = argv[2];
+    const std::string calib_path = argv[3];
+    const std::string pack_path  = argv[4];
+    int n_tok = 16;
+    for (int i = 5; i < argc; ++i) {
+        if (!strcmp(argv[i], "--tokens") && i + 1 < argc) n_tok = atoi(argv[++i]);
+    }
+
+    ink::CalibData cal;
+    if (!cal.load(calib_path)) { fprintf(stderr, "verify-moe: failed to load %s\n", calib_path.c_str()); return 1; }
+
+    // Open GGUF
+    ggml_context * meta = nullptr;
+    gguf_init_params gp = { true, &meta };
+    gguf_context * g = gguf_init_from_file(gguf_path.c_str(), gp);
+    if (!g) { fprintf(stderr, "verify-moe: cannot open gguf %s\n", gguf_path.c_str()); return 1; }
+    const uint64_t data_off = (uint64_t) gguf_get_data_offset(g);
+    int fd_in = open(gguf_path.c_str(), O_RDONLY);
+    if (fd_in < 0) return 1;
+
+    auto gf32 = [&](const char * k) { int id = gguf_find_key(g, k); return id >= 0 ? gguf_get_val_f32(g, id) : 0.0f; };
+    const float situ_beta   = gf32("inkling2_loop.activation.situ_beta");
+    const float situ_lambda = gf32("inkling2_loop.activation.situ_linear_beta");
+    const float w_scale     = gf32("inkling2_loop.expert_weights_scale");
+
+    std::map<std::string, SrcTensor> src_map;
+    for (ggml_tensor * t = ggml_get_first_tensor(meta); t; t = ggml_get_next_tensor(meta, t)) {
+        SrcTensor st;
+        st.name = t->name; st.type = t->type;
+        for (int d = 0; d < 4; ++d) st.ne[d] = t->ne[d];
+        st.foff = data_off + (uint64_t) gguf_get_tensor_offset(g, gguf_find_tensor(g, t->name));
+        st.nbytes = ggml_nbytes(t);
+        src_map[t->name] = st;
+    }
+
+    // Open PACK.inkpack
+    int fd_pk = open(pack_path.c_str(), O_RDONLY);
+    if (fd_pk < 0) { fprintf(stderr, "verify-moe: cannot open pack %s\n", pack_path.c_str()); return 1; }
+    inkpack::InkPackHeader hdr = {};
+    if (!pread_all(fd_pk, &hdr, sizeof(hdr), 0) || hdr.magic != inkpack::MAGIC) {
+        fprintf(stderr, "verify-moe: invalid pack header\n"); return 1;
+    }
+    std::vector<inkpack::TensorEntry> tdir(hdr.n_tensors);
+    if (!pread_all(fd_pk, tdir.data(), tdir.size() * sizeof(inkpack::TensorEntry), hdr.tensor_dir_off)) return 1;
+    std::map<std::string, inkpack::TensorEntry> pmap;
+    for (const auto & te : tdir) pmap[te.name] = te;
+
+    std::vector<inkpack::SectionEntry> sdir(hdr.n_sections);
+    if (hdr.n_sections > 0 && !pread_all(fd_pk, sdir.data(), sdir.size() * sizeof(inkpack::SectionEntry), hdr.sec_dir_off)) return 1;
+    inkpack::EmapSection emap = {};
+    bool has_emap = false;
+    for (const auto & se : sdir) {
+        if (se.tag == inkpack::TAG_EMAP && se.size >= sizeof(inkpack::EmapSection)) {
+            has_emap = pread_all(fd_pk, &emap, sizeof(emap), se.off);
+            break;
+        }
+    }
+    if (!has_emap) { fprintf(stderr, "verify-moe: PACK has no EMAP section!\n"); return 1; }
+
+    fprintf(stderr, "verify-moe: PACK n_ff=%u situ=(%.2f, %.2f) w_scale=%.4f tokens=%d\n",
+            hdr.n_ff, situ_beta, situ_lambda, w_scale, n_tok);
+
+    const int n_ff = (int) hdr.n_ff;
+    const int test_layers[] = {0, 5, 7, 9};
+    for (int ip : test_layers) {
+        const int ne_keep = (int) hdr.n_experts[ip];
+        std::vector<int> surv(ne_keep);
+        std::vector<int> orig_to_k(128, -1);
+        for (int k = 0; k < ne_keep; ++k) {
+            surv[k] = emap.orig_id[ip][k];
+            if (surv[k] >= 0 && surv[k] < 128) orig_to_k[surv[k]] = k;
+        }
+
+        // Load ffn_norm from GGUF & PACK to recover exact AWQ s_f stored in PACK
+        auto load_gguf_f32 = [&](const std::string & name) {
+            const auto & st = src_map[name];
+            std::vector<float> v;
+            dequant_tensor_f32(fd_in, st.foff, st.nbytes, st.type, st.ne[0]*st.ne[1]*st.ne[2]*st.ne[3], v);
+            return v;
+        };
+        auto load_pack_f32 = [&](const std::string & name) {
+            const auto & te = pmap[name];
+            std::vector<float> v;
+            dequant_tensor_f32(fd_pk, hdr.res_off + te.off, te.nbytes, (ggml_type) te.ggml_type,
+                               te.ne[0]*te.ne[1]*te.ne[2]*te.ne[3], v);
+            return v;
+        };
+
+        auto norm_g = load_gguf_f32(bn(ip, "ffn_norm.weight"));
+        auto norm_p = load_pack_f32(bn(ip, "ffn_norm.weight"));
+        std::vector<float> s_f(2304, 1.0f);
+        float sf_min = 1e9f, sf_max = 0.0f;
+        for (int c = 0; c < 2304; ++c) {
+            s_f[c] = fabsf(norm_p[c]) > 1e-12f ? (norm_g[c] / norm_p[c]) : 1.0f;
+            sf_min = std::min(sf_min, s_f[c]); sf_max = std::max(sf_max, s_f[c]);
+        }
+
+        // Synthesize N_TOK RMS-matched input vectors from calib ffn_in_sq
+        std::mt19937 rng(1234 + ip);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> rms_c(2304, 1.0f);
+        const double inv_cnt = 1.0 / std::max<uint64_t>(1, cal.ffn_in_cnt[ip]);
+        for (int c = 0; c < 2304; ++c) rms_c[c] = sqrtf((float)(cal.ffn_in_sq[(size_t) ip * 2304 + c] * inv_cnt));
+        std::vector<std::vector<float>> X(n_tok, std::vector<float>(2304));
+        std::vector<std::vector<float>> X_pk(n_tok, std::vector<float>(2304));
+        for (int t = 0; t < n_tok; ++t) {
+            for (int c = 0; c < 2304; ++c) {
+                X[t][c] = nd(rng) * rms_c[c];
+                X_pk[t][c] = X[t][c] / s_f[c];
+            }
+        }
+
+        // Router check: GGUF F32 vs PACK (Q8_0/F16)
+        auto r_g = load_gguf_f32(bn(ip, "ffn_gate_inp.weight"));
+        auto r_p = load_pack_f32(bn(ip, "ffn_gate_inp.weight"));
+        std::vector<float> b_g(128, 0.0f), b_p(ne_keep, 0.0f);
+        if (src_map.count(bn(ip, "exp_probs_b.bias"))) b_g = load_gguf_f32(bn(ip, "exp_probs_b.bias"));
+        if (pmap.count(bn(ip, "exp_probs_b.bias")))    b_p = load_pack_f32(bn(ip, "exp_probs_b.bias"));
+
+        double r_num = 0, r_den = 0; float r_max = 0;
+        int overlap_pk_emap = 0, overlap_emap_full = 0;
+        double mass_kept = 0, mass_full = 0;
+        std::vector<std::vector<int>> top_full(n_tok, std::vector<int>(8));
+        std::vector<std::vector<float>> wt_full(n_tok, std::vector<float>(8));
+        std::vector<std::vector<int>> top_emap(n_tok, std::vector<int>(8));
+        std::vector<std::vector<float>> wt_emap(n_tok, std::vector<float>(8));
+        std::vector<std::vector<int>> top_pk(n_tok, std::vector<int>(8));
+        std::vector<std::vector<float>> wt_pk(n_tok, std::vector<float>(8));
+
+        for (int t = 0; t < n_tok; ++t) {
+            float lg_g[128], pr_g[128], sl_g[128];
+            int ord_g[128];
+            for (int e = 0; e < 128; ++e) {
+                double s = 0;
+                const float * rw = r_g.data() + (size_t) e * 2304;
+                for (int c = 0; c < 2304; ++c) s += (double) rw[c] * X[t][c];
+                lg_g[e] = (float) s;
+                pr_g[e] = 1.0f / (1.0f + expf(-lg_g[e]));
+                sl_g[e] = pr_g[e] + b_g[e];
+                ord_g[e] = e;
+            }
+            std::partial_sort(ord_g, ord_g + 8, ord_g + 128, [&](int a, int b){ return sl_g[a] > sl_g[b]; });
+            float ws_f = 0;
+            for (int k = 0; k < 8; ++k) { top_full[t][k] = ord_g[k]; ws_f += pr_g[ord_g[k]]; mass_full += pr_g[ord_g[k]]; }
+            for (int k = 0; k < 8; ++k) {
+                wt_full[t][k] = pr_g[ord_g[k]] / (ws_f + 1e-20f) * w_scale;
+                if (orig_to_k[ord_g[k]] >= 0) { overlap_emap_full++; mass_kept += pr_g[ord_g[k]]; }
+            }
+
+            // GGUF restricted to EMAP
+            int ord_m[128];
+            for (int k = 0; k < ne_keep; ++k) ord_m[k] = surv[k];
+            std::partial_sort(ord_m, ord_m + 8, ord_m + ne_keep, [&](int a, int b){ return sl_g[a] > sl_g[b]; });
+            float ws_m = 0;
+            for (int k = 0; k < 8; ++k) { top_emap[t][k] = ord_m[k]; ws_m += pr_g[ord_m[k]]; }
+            for (int k = 0; k < 8; ++k) wt_emap[t][k] = pr_g[ord_m[k]] / (ws_m + 1e-20f) * w_scale;
+
+            // PACK router
+            std::vector<float> pr_p(ne_keep), sl_p(ne_keep);
+            std::vector<int> ord_p(ne_keep);
+            for (int k = 0; k < ne_keep; ++k) {
+                double s = 0;
+                const float * rw = r_p.data() + (size_t) k * 2304;
+                for (int c = 0; c < 2304; ++c) s += (double) rw[c] * X_pk[t][c];
+                float lg = (float) s;
+                double diff = lg - lg_g[surv[k]];
+                r_num += diff * diff; r_den += (double) lg_g[surv[k]] * lg_g[surv[k]];
+                r_max = std::max(r_max, fabsf((float) diff));
+                pr_p[k] = 1.0f / (1.0f + expf(-lg));
+                sl_p[k] = pr_p[k] + b_p[k];
+                ord_p[k] = k;
+            }
+            std::partial_sort(ord_p.begin(), ord_p.begin() + 8, ord_p.end(), [&](int a, int b){ return sl_p[a] > sl_p[b]; });
+            float ws_p = 0;
+            for (int k = 0; k < 8; ++k) { top_pk[t][k] = ord_p[k]; ws_p += pr_p[ord_p[k]]; }
+            for (int k = 0; k < 8; ++k) wt_pk[t][k] = pr_p[ord_p[k]] / (ws_p + 1e-20f) * w_scale;
+            for (int k = 0; k < 8; ++k)
+                for (int j = 0; j < 8; ++j)
+                    if (surv[top_pk[t][k]] == top_emap[t][j]) overlap_pk_emap++;
+        }
+
+        // Collect all unique experts needed for this layer
+        std::vector<char> need_orig(128, 0);
+        for (int t = 0; t < n_tok; ++t) {
+            for (int k = 0; k < 8; ++k) {
+                need_orig[top_full[t][k]] = 1;
+                need_orig[top_emap[t][k]] = 1;
+                need_orig[surv[top_pk[t][k]]] = 1;
+            }
+        }
+        std::vector<float> gu_sc(128, 1.0f), dn_sc(128, 1.0f);
+        if (src_map.count(bn(ip, "ffn_gate_up_exps.scale"))) gu_sc = load_gguf_f32(bn(ip, "ffn_gate_up_exps.scale"));
+        if (src_map.count(bn(ip, "ffn_down_exps.scale")))    dn_sc = load_gguf_f32(bn(ip, "ffn_down_exps.scale"));
+
+        const SrcTensor & st_gu = src_map[bn(ip, "ffn_gate_up_exps.weight")];
+        const SrcTensor & st_dn = src_map[bn(ip, "ffn_down_exps.weight")];
+        const size_t src_gu_b = ggml_row_size(st_gu.type, 2304) * 2304;
+        const size_t src_dn_b = ggml_row_size(st_dn.type, 1152) * 2304;
+        const size_t pk_gu_rb = inkpack::moe_row_bytes((inkpack::MoeDtype) hdr.gu_dtype[ip], 2304);
+        const size_t pk_dn_rb = inkpack::moe_row_bytes((inkpack::MoeDtype) hdr.dn_dtype[ip], n_ff);
+
+        // Accumulate outputs for all modes
+        enum Mode { M_FULL=0, M_EMAP, M_PACK, M_PKGU_GDN, M_GGU_PKDN, M_Q2L128, M_Q2L64, M_Q2K128, M_Q2L32, M_Q3L64, M_CNT };
+        std::vector<std::vector<double>> Y(M_CNT, std::vector<double>((size_t) n_tok * 2304, 0.0));
+
+        std::vector<uint8_t> raw_gu(src_gu_b), raw_dn(src_dn_b);
+        std::vector<float> f_gu(2304 * 2304), f_dn(2304 * 1152);
+        std::vector<uint8_t> pk_gu(hdr.gu_stride[ip]), pk_dn(hdr.dn_stride[ip]);
+        std::vector<float> dec_pk_gu(2 * n_ff * 2304), dec_pk_dn(2304 * n_ff);
+
+        auto eval_expert = [&](const float * Wg, const float * Wu, int gu_stride_row,
+                               const float * Wd, int nf, const float * xvec, float wt, double * yout) {
+            std::vector<float> h(nf);
+            for (int r = 0; r < nf; ++r) {
+                const float * gr = Wg + (size_t) r * gu_stride_row;
+                const float * ur = Wu + (size_t) r * gu_stride_row;
+                float g = 0, u = 0;
+                for (int c = 0; c < 2304; ++c) { g += gr[c] * xvec[c]; u += ur[c] * xvec[c]; }
+                h[r] = vm_situ(g, u, situ_beta, situ_lambda);
+            }
+            for (int r = 0; r < 2304; ++r) {
+                const float * dr = Wd + (size_t) r * nf;
+                float s = 0;
+                for (int c = 0; c < nf; ++c) s += dr[c] * h[c];
+                yout[r] += (double)(wt * s);
+            }
+        };
+
+        for (int orig_e = 0; orig_e < 128; ++orig_e) {
+            if (!need_orig[orig_e]) continue;
+            // Find which tokens use this expert under FULL, EMAP, PACK
+            std::vector<std::pair<int,float>> use_full, use_emap, use_pk;
+            for (int t = 0; t < n_tok; ++t) {
+                for (int k = 0; k < 8; ++k) {
+                    if (top_full[t][k] == orig_e) use_full.push_back({t, wt_full[t][k]});
+                    if (top_emap[t][k] == orig_e) use_emap.push_back({t, wt_emap[t][k]});
+                    if (surv[top_pk[t][k]] == orig_e) use_pk.push_back({t, wt_pk[t][k]});
+                }
+            }
+            if (!pread_all(fd_in, raw_gu.data(), src_gu_b, st_gu.foff + (uint64_t) orig_e * src_gu_b)) abort();
+            if (!pread_all(fd_in, raw_dn.data(), src_dn_b, st_dn.foff + (uint64_t) orig_e * src_dn_b)) abort();
+            ggml_get_type_traits(st_gu.type)->to_float(raw_gu.data(), f_gu.data(), 2304LL * 2304LL);
+            ggml_get_type_traits(st_dn.type)->to_float(raw_dn.data(), f_dn.data(), 2304LL * 1152LL);
+            const float gsc = gu_sc[orig_e], dsc = dn_sc[orig_e];
+            for (float & v : f_gu) v *= gsc;
+            for (float & v : f_dn) v *= dsc;
+
+            for (auto [t, w] : use_full)
+                eval_expert(f_gu.data(), f_gu.data() + 1152 * 2304, 2304, f_dn.data(), 1152, X[t].data(), w, &Y[M_FULL][(size_t) t * 2304]);
+            for (auto [t, w] : use_emap)
+                eval_expert(f_gu.data(), f_gu.data() + 1152 * 2304, 2304, f_dn.data(), 1152, X[t].data(), w, &Y[M_EMAP][(size_t) t * 2304]);
+
+            const int pk_k = orig_to_k[orig_e];
+            if (pk_k >= 0 && (!use_pk.empty() || !use_emap.empty())) {
+                if (!pread_all(fd_pk, pk_gu.data(), hdr.gu_stride[ip], hdr.moe_off + hdr.gu_off[ip] + (uint64_t) pk_k * hdr.gu_stride[ip])) abort();
+                if (!pread_all(fd_pk, pk_dn.data(), hdr.dn_stride[ip], hdr.moe_off + hdr.dn_off[ip] + (uint64_t) pk_k * hdr.dn_stride[ip])) abort();
+                for (int r = 0; r < 2 * n_ff; ++r) {
+                    if (hdr.gu_dtype[ip] == inkpack::DTYPE_Q2L64)
+                        inkpack::dequantize_q2l64_row((const inkpack::blk_q2l64 *)(pk_gu.data() + (size_t) r * pk_gu_rb), 2304, dec_pk_gu.data() + (size_t) r * 2304);
+                    else
+                        inkpack::dequantize_q2l128_row((const inkpack::blk_q2l128 *)(pk_gu.data() + (size_t) r * pk_gu_rb), 2304, dec_pk_gu.data() + (size_t) r * 2304);
+                }
+                for (int r = 0; r < 2304; ++r) {
+                    if (hdr.dn_dtype[ip] == inkpack::DTYPE_Q2L64)
+                        inkpack::dequantize_q2l64_row((const inkpack::blk_q2l64 *)(pk_dn.data() + (size_t) r * pk_dn_rb), n_ff, dec_pk_dn.data() + (size_t) r * n_ff);
+                    else
+                        inkpack::dequantize_q2l128_row((const inkpack::blk_q2l128 *)(pk_dn.data() + (size_t) r * pk_dn_rb), n_ff, dec_pk_dn.data() + (size_t) r * n_ff);
+                }
+                // De-interleave dec_pk_gu [2*r, 2*r+1] into gate[r], up[r]
+                std::vector<float> pg((size_t) n_ff * 2304), pu((size_t) n_ff * 2304);
+                for (int r = 0; r < n_ff; ++r) {
+                    memcpy(pg.data() + (size_t) r * 2304, dec_pk_gu.data() + (size_t)(2 * r) * 2304, 2304 * 4);
+                    memcpy(pu.data() + (size_t) r * 2304, dec_pk_gu.data() + (size_t)(2 * r + 1) * 2304, 2304 * 4);
+                }
+                for (auto [t, w] : use_pk)
+                    eval_expert(pg.data(), pu.data(), 2304, dec_pk_dn.data(), n_ff, X_pk[t].data(), w, &Y[M_PACK][(size_t) t * 2304]);
+                if (n_ff == 1152) {
+                    for (auto [t, w] : use_emap) {
+                        eval_expert(pg.data(), pu.data(), 2304, f_dn.data(), 1152, X_pk[t].data(), w, &Y[M_PKGU_GDN][(size_t) t * 2304]);
+                        eval_expert(f_gu.data(), f_gu.data() + 1152 * 2304, 2304, dec_pk_dn.data(), 1152, X[t].data(), w, &Y[M_GGU_PKDN][(size_t) t * 2304]);
+                    }
+                }
+            }
+
+            // Candidate gate_up quantizers (with exact GGUF down, alpha=0, unweighted) on EMAP experts
+            if (!use_emap.empty()) {
+                std::vector<float> qgu(2304 * 2304);
+                auto run_cand = [&](Mode md, auto && qfn) {
+                    for (int r = 0; r < 2304; ++r) qfn(f_gu.data() + (size_t) r * 2304, qgu.data() + (size_t) r * 2304);
+                    for (auto [t, w] : use_emap)
+                        eval_expert(qgu.data(), qgu.data() + 1152 * 2304, 2304, f_dn.data(), 1152, X[t].data(), w, &Y[md][(size_t) t * 2304]);
+                };
+                run_cand(M_Q2L128, [](const float * s, float * d){ sim_quant_linear_row(s, 2304, 128, 4, d); });
+                run_cand(M_Q2L64,  [](const float * s, float * d){ sim_quant_linear_row(s, 2304,  64, 4, d); });
+                run_cand(M_Q2K128, [](const float * s, float * d){ sim_quant_q2k128_row(s, 2304, d); });
+                run_cand(M_Q2L32,  [](const float * s, float * d){ sim_quant_linear_row(s, 2304,  32, 4, d); });
+                run_cand(M_Q3L64,  [](const float * s, float * d){ sim_quant_linear_row(s, 2304,  64, 8, d); });
+            }
+        }
+
+        auto rel_l2 = [&](Mode a, Mode b) {
+            double num = 0, den = 0;
+            for (size_t i = 0; i < Y[a].size(); ++i) {
+                double e = Y[a][i] - Y[b][i]; num += e * e; den += Y[b][i] * Y[b][i];
+            }
+            return 100.0 * sqrt(num / std::max(den, 1e-30));
+        };
+
+        fprintf(stderr,
+                "\n=== L%02d (%s + %s, kept %d/128, awq_sf=[%.3f,%.3f]) ===\n"
+                "  Router PACK vs GGUF-EMAP : rel_rmse=%.4f%% max_abs=%.4f top8_overlap=%d/%d (%.1f%%)\n"
+                "  Pruning EMAP vs Full128  : top8_survived=%d/%d (%.1f%%) mass_kept=%.1f%% | MoE rel_L2 = %.2f%%\n"
+                "  PACK bytes vs Full128    : MoE rel_L2 = %.2f%%\n"
+                "  PACK bytes vs GGUF-EMAP  : MoE rel_L2 = %.2f%%  (gu_only=%.2f%%, dn_only=%.2f%%)\n"
+                "  Candidate gate_up vs EMAP: Q2L128(2.25)=%.2f%% | Q2L64(2.50)=%.2f%% | Q2K128(2.50,bs32)=%.2f%% | Q2L32(3.00)=%.2f%% | Q3L64(3.50)=%.2f%%\n",
+                ip, ggml_type_name(st_gu.type), ggml_type_name(st_dn.type), ne_keep, sf_min, sf_max,
+                100.0 * sqrt(r_num / std::max(r_den, 1e-30)), r_max, overlap_pk_emap, n_tok * 8, 100.0 * overlap_pk_emap / (n_tok * 8),
+                overlap_emap_full, n_tok * 8, 100.0 * overlap_emap_full / (n_tok * 8), 100.0 * mass_kept / std::max(mass_full, 1e-30), rel_l2(M_EMAP, M_FULL),
+                rel_l2(M_PACK, M_FULL),
+                rel_l2(M_PACK, M_EMAP), rel_l2(M_PKGU_GDN, M_EMAP), rel_l2(M_GGU_PKDN, M_EMAP),
+                rel_l2(M_Q2L128, M_EMAP), rel_l2(M_Q2L64, M_EMAP), rel_l2(M_Q2K128, M_EMAP), rel_l2(M_Q2L32, M_EMAP), rel_l2(M_Q3L64, M_EMAP));
+    }
+
+    close(fd_pk); close(fd_in);
+    gguf_free(g); ggml_free(meta);
+    return 0;
+}
+
+// ------------------------------------------------------------------ Subcommand 6: pack-contig
+// Zero-pruning (ALL 3,072 experts, 0% expert deletion), zero-MoE-requantization-loss (.inkpack v1 + FLAG_CONTIG_LOSSLESS):
+//   - Copies ALL 3,072 experts bit-for-bit in their native GGUF dtypes (IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S + Q2_0/NVFP4)
+//   - Packs each expert contiguously as [gu_e | dn_e] so every SSD read fetches both in ONE sequential syscall
+//   - Optional --sort-experts 1 (default): exact algebraic permutation of 0..127 per layer by calib energy descending
+//     (updates router, probs_b, gu_scale, dn_scale, EMAP, and [gu_e|dn_e] in lockstep -> 0.000% error, hot experts at offset 0!)
+//   - Pre-quantizes & fuses RESIDENT_DENSE (attn_qgr Q4_K, optional --core-attn-dtype q3_k, ctrl Q8_0, router Q8_0) + LM_HEAD Q3_K
+//   - Streams in <128 MiB RAM; verifies L00/L09 expert bytes bit-for-bit via memcmp == 0!
+static int cmd_pack_contig(int argc, char ** argv) {
+    if (argc < 5) {
+        fprintf(stderr,
+            "usage: ink-repack pack-contig MODEL.gguf CALIB.bin OUT.inkpack [options]\n"
+            "  (CALIB.bin may be '-' if --sort-experts 0)\n"
+            "  --attn-dtype q4_k|q4_0         (default q4_k)\n"
+            "  --core-attn-dtype q4_k|q3_k    (default q4_k; q3_k saves ~55 MiB RAM & -170 MiB/tok Core BW)\n"
+            "  --router-dtype q8_0|f16        (default q8_0; -40 MiB/tok decode BW, 100%% top-8 overlap)\n"
+            "  --lm-dtype q3_k|q4_k|q4_0      (default q3_k)\n"
+            "  --fuse-qgr 1|0                 (default 1)\n"
+            "  --sort-experts 1|0             (default 1: exact permutation placing hottest experts first)\n"
+            "  --threads N                    (default 4)\n");
+        return 1;
+    }
+    const std::string gguf_path  = argv[2];
+    const std::string calib_path = argv[3];
+    const std::string out_path   = argv[4];
+
+    std::string attn_dt_str = "q4_k", core_attn_dt_str = "q4_k", router_dt_str = "q8_0", lm_dt_str = "q3_k";
+    bool fuse_qgr = true, sort_experts = true;
+    int n_threads = 4;
+
+    for (int i = 5; i < argc; ++i) {
+        if (!strcmp(argv[i], "--attn-dtype") && i + 1 < argc)           attn_dt_str = argv[++i];
+        else if (!strcmp(argv[i], "--core-attn-dtype") && i + 1 < argc) core_attn_dt_str = argv[++i];
+        else if (!strcmp(argv[i], "--router-dtype") && i + 1 < argc)    router_dt_str = argv[++i];
+        else if (!strcmp(argv[i], "--lm-dtype") && i + 1 < argc)        lm_dt_str = argv[++i];
+        else if (!strcmp(argv[i], "--fuse-qgr") && i + 1 < argc)        fuse_qgr = atoi(argv[++i]) != 0;
+        else if (!strcmp(argv[i], "--sort-experts") && i + 1 < argc)    sort_experts = atoi(argv[++i]) != 0;
+        else if (!strcmp(argv[i], "--threads") && i + 1 < argc)         n_threads = std::max(1, atoi(argv[++i]));
+    }
+
+    ink::CalibData cal;
+    bool have_cal = false;
+    if (sort_experts && calib_path != "-") {
+        if (!cal.load(calib_path)) { fprintf(stderr, "pack-contig: failed to load %s\n", calib_path.c_str()); return 1; }
+        have_cal = true;
+    }
+
+    const double t0 = now_s();
+    ggml_context * meta = nullptr;
+    gguf_init_params gp = { true, &meta };
+    gguf_context * g = gguf_init_from_file(gguf_path.c_str(), gp);
+    if (!g) { fprintf(stderr, "pack-contig: cannot open %s\n", gguf_path.c_str()); return 1; }
+
+    auto u32 = [&](const char * k) { int id = gguf_find_key(g, k); return id >= 0 ? gguf_get_val_u32(g, id) : 0u; };
+    auto f32 = [&](const char * k) { int id = gguf_find_key(g, k); return id >= 0 ? gguf_get_val_f32(g, id) : 0.0f; };
+
+    inkpack::InkPackHeader hdr = {};
+    hdr.magic        = inkpack::MAGIC;
+    hdr.version      = inkpack::VERSION;
+    hdr.header_bytes = sizeof(inkpack::InkPackHeader);
+    hdr.flags        = (fuse_qgr ? inkpack::FLAG_QGR_FUSED : 0u) | inkpack::FLAG_CONTIG_LOSSLESS;
+    hdr.n_embd       = u32("inkling2_loop.embedding_length");
+    hdr.n_ff         = u32("inkling2_loop.expert_feed_forward_length");
+    hdr.n_head       = u32("inkling2_loop.attention.head_count");
+    hdr.n_head_kv    = u32("inkling2_loop.attention.head_count_kv");
+    hdr.head_dim     = u32("inkling2_loop.attention.key_length");
+    hdr.n_phys       = u32("inkling2_loop.block_count");
+    hdr.core_start   = u32("inkling2_loop.loop.core_start");
+    hdr.core_end     = u32("inkling2_loop.loop.core_end");
+    hdr.n_passes     = u32("inkling2_loop.loop.num_passes");
+    hdr.n_used       = u32("inkling2_loop.expert_used_count");
+    hdr.n_vocab      = u32("inkling2_loop.vocab_size_unpadded");
+    hdr.n_vocab_pad  = u32("inkling2_loop.vocab_size");
+    hdr.log_floor    = u32("inkling2_loop.attention.log_scale_floor");
+    hdr.rel_extent   = u32("inkling2_loop.attention.relative_extent");
+    hdr.eps          = f32("inkling2_loop.attention.layer_norm_rms_epsilon");
+    hdr.qk_clip      = f32("inkling2_loop.attention.qk_clip");
+    hdr.rel_clip     = f32("inkling2_loop.attention.relative_clip");
+    hdr.log_alpha    = f32("inkling2_loop.attention.log_scale_alpha");
+    hdr.situ_beta    = f32("inkling2_loop.activation.situ_beta");
+    hdr.situ_lambda  = f32("inkling2_loop.activation.situ_linear_beta");
+    hdr.w_scale      = f32("inkling2_loop.expert_weights_scale");
+    hdr.softcap      = f32("inkling2_loop.final_logit_softcapping");
+
+    bool swa[24];
+    {
+        const int kid = gguf_find_key(g, "inkling2_loop.attention.sliding_window_pattern");
+        const uint8_t * pat = kid >= 0 ? (const uint8_t *) gguf_get_arr_data(g, kid) : nullptr;
+        for (int il = 0; il < 24; ++il) {
+            swa[il] = pat ? (pat[il] != 0) : true;
+            if (swa[il]) hdr.swa_mask |= (1u << il);
+            const bool is_core = (il >= (int) hdr.core_start && il < (int) hdr.core_end);
+            if (fuse_qgr && swa[il] && !is_core) hdr.qgr_has_kv_mask |= (1u << il);
+        }
+    }
+
+    const uint64_t data_off = (uint64_t) gguf_get_data_offset(g);
+    std::map<std::string, SrcTensor> src_map;
+    for (ggml_tensor * t = ggml_get_first_tensor(meta); t; t = ggml_get_next_tensor(meta, t)) {
+        SrcTensor st;
+        st.name = t->name; st.type = t->type;
+        for (int d = 0; d < 4; ++d) st.ne[d] = t->ne[d];
+        st.foff = data_off + (uint64_t) gguf_get_tensor_offset(g, gguf_find_tensor(g, t->name));
+        st.nbytes = ggml_nbytes(t);
+        src_map[t->name] = st;
+    }
+
+    int fd_in = open(gguf_path.c_str(), O_RDONLY);
+    if (fd_in < 0) { fprintf(stderr, "pack-contig: cannot open %s\n", gguf_path.c_str()); return 1; }
+    fcntl(fd_in, F_NOCACHE, 1);
+    int fd_out = open(out_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd_out < 0) { fprintf(stderr, "pack-contig: cannot create %s\n", out_path.c_str()); close(fd_in); return 1; }
+
+    // Exact per-layer permutation perm[ip][new_k] = orig_e (sorted by calib energy descending if enabled)
+    int perm[24][128];
+    inkpack::EmapSection emap = {};
+    for (int ip = 0; ip < 24; ++ip) {
+        for (int e = 0; e < 128; ++e) perm[ip][e] = e;
+        if (have_cal) {
+            std::sort(perm[ip], perm[ip] + 128, [&](int a, int b) {
+                return cal.exp_energy[(size_t) ip * 128 + a] > cal.exp_energy[(size_t) ip * 128 + b];
+            });
+        }
+        for (int k = 0; k < 128; ++k) emap.orig_id[ip][k] = (int16_t) perm[ip][k];
+    }
+
+    const ggml_type attn_dt      = parse_dense_dtype(attn_dt_str);
+    const ggml_type core_attn_dt = parse_dense_dtype(core_attn_dt_str);
+    const ggml_type router_dt    = parse_dense_dtype(router_dt_str);
+    const ggml_type lm_dt        = parse_dense_dtype(lm_dt_str);
+
+    // -------------------------------------------------------------- Region 1: RESIDENT_DENSE
+    static constexpr uint64_t DIR_RESERVED_END = 7u * inkpack::PAGE_ALIGN;
+    hdr.tensor_dir_off = sizeof(inkpack::InkPackHeader);
+    hdr.res_off        = DIR_RESERVED_END;
+
+    std::vector<inkpack::TensorEntry> tdir;
+    uint64_t res_cursor = 0;
+
+    auto emit_res = [&](const std::string & name, ggml_type dt, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+                        const void * data, size_t nbytes) {
+        res_cursor = inkpack::align_up(res_cursor, inkpack::TENSOR_ALIGN);
+        inkpack::TensorEntry te = {};
+        strncpy(te.name, name.c_str(), sizeof(te.name) - 1);
+        te.ggml_type = (uint32_t) dt;
+        te.ne[0] = ne0; te.ne[1] = ne1; te.ne[2] = ne2; te.ne[3] = ne3;
+        te.ndim = (ne3 > 1) ? 4 : ((ne2 > 1) ? 3 : ((ne1 > 1) ? 2 : 1));
+        te.off = res_cursor;
+        te.nbytes = nbytes;
+        if (!pwrite_all(fd_out, data, nbytes, hdr.res_off + res_cursor)) {
+            fprintf(stderr, "pack-contig: write failed for %s\n", name.c_str()); abort();
+        }
+        res_cursor += nbytes;
+        tdir.push_back(te);
+    };
+
+    auto load_f32 = [&](const std::string & name, int64_t & ne0, int64_t & ne1) -> std::vector<float> {
+        auto it = src_map.find(name);
+        if (it == src_map.end()) { fprintf(stderr, "pack-contig: missing %s\n", name.c_str()); abort(); }
+        const SrcTensor & st = it->second;
+        ne0 = st.ne[0]; ne1 = st.ne[1];
+        std::vector<float> w;
+        dequant_tensor_f32(fd_in, st.foff, st.nbytes, st.type, ne0 * ne1 * st.ne[2] * st.ne[3], w);
+        return w;
+    };
+
+    auto emit_quant_mat = [&](const std::string & name, ggml_type dst_t, const std::vector<float> & w,
+                              int64_t ne0, int64_t ne1) {
+        const size_t nbytes = (dst_t == GGML_TYPE_F32) ? (size_t) ne0 * ne1 * 4
+                            : (dst_t == GGML_TYPE_F16) ? (size_t) ne0 * ne1 * 2
+                            : ggml_row_size(dst_t, ne0) * (size_t) ne1;
+        std::vector<uint8_t> buf(nbytes);
+        quantize_matrix_mt(dst_t, w.data(), buf.data(), ne1, ne0, nullptr, n_threads);
+        emit_res(name, dst_t, ne0, ne1, 1, 1, buf.data(), nbytes);
+    };
+
+    fprintf(stderr, "pack-contig: RESIDENT_DENSE (attn=%s, core_attn=%s, router=%s, lm=%s, fuse_qgr=%d, sort=%d)...\n",
+            attn_dt_str.c_str(), core_attn_dt_str.c_str(), router_dt_str.c_str(), lm_dt_str.c_str(), (int) fuse_qgr, (int) have_cal);
+
+    {
+        int64_t ne0, ne1;
+        auto tn = load_f32("token_embd_norm.weight", ne0, ne1);
+        emit_res("token_embd_norm.weight", GGML_TYPE_F32, ne0, ne1, 1, 1, tn.data(), tn.size() * 4);
+        auto on = load_f32("output_norm.weight", ne0, ne1);
+        emit_res("output_norm.weight", GGML_TYPE_F32, ne0, ne1, 1, 1, on.data(), on.size() * 4);
+        auto oq = load_f32("output_res_query.weight", ne0, ne1);
+        emit_res("output_res_query.weight", GGML_TYPE_F32, ne0, ne1, 1, 1, oq.data(), oq.size() * 4);
+    }
+
+    const char * ctrl_names[4] = {"q", "k", "v", "ffn"};
+    for (int il = 0; il < 24; ++il) {
+        const bool is_core = (il >= (int) hdr.core_start && il < (int) hdr.core_end);
+        const ggml_type l_attn_dt = is_core ? core_attn_dt : attn_dt;
+        int64_t ne0, ne1;
+
+        if (swa[il]) {
+            auto w = load_f32(bn(il, "attn_norm.weight"), ne0, ne1);
+            emit_res(bn(il, "attn_norm.weight"), GGML_TYPE_F32, ne0, ne1, 1, 1, w.data(), w.size() * 4);
+        } else {
+            for (const char * nm : {"attn_q_inp_norm.weight", "attn_k_inp_norm.weight", "attn_v_inp_norm.weight"}) {
+                auto w = load_f32(bn(il, nm), ne0, ne1);
+                emit_res(bn(il, nm), GGML_TYPE_F32, ne0, ne1, 1, 1, w.data(), w.size() * 4);
+            }
+        }
+
+        auto wq    = load_f32(bn(il, "attn_q.weight"),    ne0, ne1);
+        auto wgate = load_f32(bn(il, "attn_gate.weight"), ne0, ne1);
+        auto wrel  = load_f32(bn(il, "attn_rel.weight"),  ne0, ne1);
+        auto wk    = load_f32(bn(il, "attn_k.weight"),    ne0, ne1);
+        auto wv    = load_f32(bn(il, "attn_v.weight"),    ne0, ne1);
+
+        if (fuse_qgr) {
+            const bool has_kv = (hdr.qgr_has_kv_mask & (1u << il)) != 0;
+            const int64_t rows = has_kv ? (3072 + 3072 + 384 + 1024 + 1024) : (3072 + 3072 + 384);
+            std::vector<float> qgr;
+            qgr.reserve((size_t) rows * 2304);
+            qgr.insert(qgr.end(), wq.begin(), wq.end());
+            qgr.insert(qgr.end(), wgate.begin(), wgate.end());
+            qgr.insert(qgr.end(), wrel.begin(), wrel.end());
+            if (has_kv) { qgr.insert(qgr.end(), wk.begin(), wk.end()); qgr.insert(qgr.end(), wv.begin(), wv.end()); }
+            emit_quant_mat(bn(il, "attn_qgr.weight"), l_attn_dt, qgr, 2304, rows);
+            if (!has_kv) {
+                emit_quant_mat(bn(il, "attn_k.weight"), l_attn_dt, wk, 2304, 1024);
+                emit_quant_mat(bn(il, "attn_v.weight"), l_attn_dt, wv, 2304, 1024);
+            }
+        } else {
+            emit_quant_mat(bn(il, "attn_q.weight"),    l_attn_dt, wq,    2304, 3072);
+            emit_quant_mat(bn(il, "attn_gate.weight"), l_attn_dt, wgate, 2304, 3072);
+            emit_quant_mat(bn(il, "attn_rel.weight"),  l_attn_dt, wrel,  2304, 384);
+            emit_quant_mat(bn(il, "attn_k.weight"),    l_attn_dt, wk,    2304, 1024);
+            emit_quant_mat(bn(il, "attn_v.weight"),    l_attn_dt, wv,    2304, 1024);
+        }
+
+        auto wo = load_f32(bn(il, "attn_output.weight"), ne0, ne1);
+        emit_quant_mat(bn(il, "attn_output.weight"), l_attn_dt, wo, ne0, ne1);
+
+        auto sp = load_f32(bn(il, "attn_sink_proj.weight"), ne0, ne1);
+        emit_quant_mat(bn(il, "attn_sink_proj.weight"), GGML_TYPE_F16, sp, ne0, ne1);
+        if (!swa[il]) {
+            auto kcp = load_f32(bn(il, "attn_k_conv_proj.weight"), ne0, ne1);
+            emit_quant_mat(bn(il, "attn_k_conv_proj.weight"), GGML_TYPE_F16, kcp, ne0, ne1);
+            auto vcp = load_f32(bn(il, "attn_v_conv_proj.weight"), ne0, ne1);
+            emit_quant_mat(bn(il, "attn_v_conv_proj.weight"), GGML_TYPE_F16, vcp, ne0, ne1);
+        }
+
+        const char * f32_names[] = {
+            "attn_q_clip.weight", "attn_rel_bias.weight", "attn_rel_clip.weight",
+            "attn_k_conv.weight", "attn_v_conv.weight", "attn_post_conv.weight",
+            "ffn_post_conv.weight", "ffn_res_query.weight", "ffn_norm.weight"
+        };
+        for (const char * fn : f32_names) {
+            auto w = load_f32(bn(il, fn), ne0, ne1);
+            const auto & st = src_map[bn(il, fn)];
+            emit_res(bn(il, fn), GGML_TYPE_F32, st.ne[0], st.ne[1], st.ne[2], st.ne[3], w.data(), w.size() * 4);
+        }
+        if (il > 0) {
+            auto w = load_f32(bn(il, "attn_res_query.weight"), ne0, ne1);
+            const auto & st = src_map[bn(il, "attn_res_query.weight")];
+            emit_res(bn(il, "attn_res_query.weight"), GGML_TYPE_F32, st.ne[0], st.ne[1], st.ne[2], st.ne[3], w.data(), w.size() * 4);
+        }
+
+        // Permuted router, probs_b, and native expert scales (100% exact algebraic identity!)
+        {
+            auto full_r = load_f32(bn(il, "ffn_gate_inp.weight"), ne0, ne1);
+            std::vector<float> perm_r((size_t) 128 * 2304);
+            for (int k = 0; k < 128; ++k)
+                memcpy(perm_r.data() + (size_t) k * 2304, full_r.data() + (size_t) perm[il][k] * 2304, 2304 * 4);
+            emit_quant_mat(bn(il, "ffn_gate_inp.weight"), router_dt, perm_r, 2304, 128);
+
+            std::vector<float> perm_b(128, 0.0f);
+            if (src_map.count(bn(il, "exp_probs_b.bias"))) {
+                auto full_b = load_f32(bn(il, "exp_probs_b.bias"), ne0, ne1);
+                for (int k = 0; k < 128; ++k) perm_b[k] = full_b[perm[il][k]];
+            }
+            emit_res(bn(il, "exp_probs_b.bias"), GGML_TYPE_F32, 128, 1, 1, 1, perm_b.data(), perm_b.size() * 4);
+
+            std::vector<float> perm_gs(128, 1.0f), perm_ds(128, 1.0f);
+            if (src_map.count(bn(il, "ffn_gate_up_exps.scale"))) {
+                auto gs = load_f32(bn(il, "ffn_gate_up_exps.scale"), ne0, ne1);
+                for (int k = 0; k < 128; ++k) perm_gs[k] = gs[perm[il][k]];
+            }
+            if (src_map.count(bn(il, "ffn_down_exps.scale"))) {
+                auto ds = load_f32(bn(il, "ffn_down_exps.scale"), ne0, ne1);
+                for (int k = 0; k < 128; ++k) perm_ds[k] = ds[perm[il][k]];
+            }
+            emit_res(bn(il, "ffn_gate_up_exps.scale"), GGML_TYPE_F32, 128, 1, 1, 1, perm_gs.data(), perm_gs.size() * 4);
+            emit_res(bn(il, "ffn_down_exps.scale"),    GGML_TYPE_F32, 128, 1, 1, 1, perm_ds.data(), perm_ds.size() * 4);
+        }
+
+        if (is_core) {
+            auto mq = load_f32(bn(il, "loop_msg_query.weight"), ne0, ne1);
+            const auto & st = src_map[bn(il, "loop_msg_query.weight")];
+            emit_res(bn(il, "loop_msg_query.weight"), GGML_TYPE_F32, st.ne[0], st.ne[1], st.ne[2], st.ne[3], mq.data(), mq.size() * 4);
+            for (int c = 0; c < 4; ++c) {
+                const std::string pfx = std::string("loop_") + ctrl_names[c] + "_ctrl_";
+                for (const char * sub : {"down.weight", "gain.weight", "forget.weight"}) {
+                    auto w = load_f32(bn(il, pfx + sub), ne0, ne1);
+                    emit_quant_mat(bn(il, pfx + sub), GGML_TYPE_Q8_0, w, ne0, ne1);
+                }
+            }
+        }
+    }
+    hdr.res_size = inkpack::align_up(res_cursor, inkpack::PAGE_ALIGN);
+    fprintf(stderr, "pack-contig: RESIDENT_DENSE = %.2f MiB (%zu tensors) in %.2f s\n",
+            hdr.res_size / 1048576.0, tdir.size(), now_s() - t0);
+
+    // -------------------------------------------------------------- Region 2: MOE_BANK (ALL 3,072 lossless contiguous [gu_e | dn_e])
+    hdr.moe_off = hdr.res_off + hdr.res_size;
+    uint64_t moe_cursor = 0;
+    const double t_moe0 = now_s();
+    uint64_t core_bytes = 0, pre_bytes = 0, coda_bytes = 0;
+
+    for (int ip = 0; ip < 24; ++ip) {
+        const SrcTensor & st_gu = src_map[bn(ip, "ffn_gate_up_exps.weight")];
+        const SrcTensor & st_dn = src_map[bn(ip, "ffn_down_exps.weight")];
+        const size_t src_gu_b = ggml_row_size(st_gu.type, 2304) * 2304;
+        const size_t src_dn_b = ggml_row_size(st_dn.type, 1152) * 2304;
+        const size_t gu_pad   = inkpack::align_up(src_gu_b, inkpack::TENSOR_ALIGN);
+        const size_t dn_pad   = inkpack::align_up(src_dn_b, inkpack::TENSOR_ALIGN);
+        const size_t rec_str  = gu_pad + dn_pad;
+
+        moe_cursor = inkpack::align_up(moe_cursor, inkpack::PAGE_ALIGN);
+        hdr.n_experts[ip] = 128;
+        hdr.gu_dtype[ip]  = (uint8_t) st_gu.type;
+        hdr.dn_dtype[ip]  = (uint8_t) st_dn.type;
+        hdr.gu_off[ip]    = moe_cursor;
+        hdr.dn_off[ip]    = gu_pad;    // offset of dn inside each [gu_e | dn_e] record!
+        hdr.gu_stride[ip] = gu_pad;
+        hdr.dn_stride[ip] = dn_pad;
+
+        const uint64_t lay_bytes = 128ull * rec_str;
+        if (ip < (int) hdr.core_start) pre_bytes += lay_bytes;
+        else if (ip < (int) hdr.core_end) core_bytes += lay_bytes;
+        else coda_bytes += lay_bytes;
+
+        std::vector<uint8_t> rec(rec_str, 0);
+        for (int k = 0; k < 128; ++k) {
+            const int orig_e = perm[ip][k];
+            memset(rec.data(), 0, rec_str);
+            if (!pread_all(fd_in, rec.data(), src_gu_b, st_gu.foff + (uint64_t) orig_e * src_gu_b)) abort();
+            if (!pread_all(fd_in, rec.data() + gu_pad, src_dn_b, st_dn.foff + (uint64_t) orig_e * src_dn_b)) abort();
+            if (!pwrite_all(fd_out, rec.data(), rec_str, hdr.moe_off + moe_cursor + (uint64_t) k * rec_str)) abort();
+        }
+        // Bit-exact self-check on L00 & L09 k=0
+        if (ip == 0 || ip == 9) {
+            std::vector<uint8_t> chk(rec_str), ref_gu(src_gu_b), ref_dn(src_dn_b);
+            const int orig_e = perm[ip][0];
+            if (!pread_all(fd_out, chk.data(), rec_str, hdr.moe_off + moe_cursor)) abort();
+            if (!pread_all(fd_in, ref_gu.data(), src_gu_b, st_gu.foff + (uint64_t) orig_e * src_gu_b)) abort();
+            if (!pread_all(fd_in, ref_dn.data(), src_dn_b, st_dn.foff + (uint64_t) orig_e * src_dn_b)) abort();
+            const bool ok = (memcmp(chk.data(), ref_gu.data(), src_gu_b) == 0) &&
+                            (memcmp(chk.data() + gu_pad, ref_dn.data(), src_dn_b) == 0);
+            fprintf(stderr, "pack-contig: L%02d k=0 (orig e%d, %s+%s, rec=%.2f MiB) bit-exact check: %s\n",
+                    ip, orig_e, ggml_type_name(st_gu.type), ggml_type_name(st_dn.type),
+                    rec_str / 1048576.0, ok ? "PASS" : "FAIL");
+            if (!ok) abort();
+        }
+        moe_cursor += lay_bytes;
+    }
+    hdr.moe_size = inkpack::align_up(moe_cursor, inkpack::PAGE_ALIGN);
+    fprintf(stderr, "pack-contig: MOE_BANK = %.3f GiB (3072 lossless experts: pre %.2f + core %.2f + coda %.2f GiB) in %.2f s\n",
+            hdr.moe_size / 1073741824.0, pre_bytes / 1073741824.0, core_bytes / 1073741824.0, coda_bytes / 1073741824.0,
+            now_s() - t_moe0);
+
+    // -------------------------------------------------------------- Region 3: LM_HEAD (streamed in 8192-row chunks)
+    hdr.lm_off = hdr.moe_off + hdr.moe_size;
+    {
+        const SrcTensor & st_lm = src_map["output.weight"];
+        const int64_t n_rows = st_lm.ne[1], n_cols = st_lm.ne[0];
+        const size_t src_row = ggml_row_size(st_lm.type, n_cols);
+        const size_t dst_row = (lm_dt == GGML_TYPE_F16) ? (size_t) n_cols * 2 : ggml_row_size(lm_dt, n_cols);
+        hdr.lm_ggml_type = (uint32_t) lm_dt;
+        hdr.lm_row_bytes = (uint32_t) dst_row;
+        const int64_t chunk_rows = 8192;
+        std::vector<uint8_t> raw_chunk((size_t) chunk_rows * src_row);
+        std::vector<float>   f_chunk((size_t) chunk_rows * n_cols);
+        std::vector<uint8_t> out_chunk((size_t) chunk_rows * dst_row);
+        for (int64_t r0 = 0; r0 < n_rows; r0 += chunk_rows) {
+            const int64_t nr = std::min(chunk_rows, n_rows - r0);
+            if (!pread_all(fd_in, raw_chunk.data(), (size_t) nr * src_row, st_lm.foff + (uint64_t) r0 * src_row)) abort();
+            ggml_get_type_traits(st_lm.type)->to_float(raw_chunk.data(), f_chunk.data(), nr * n_cols);
+            quantize_matrix_mt(lm_dt, f_chunk.data(), out_chunk.data(), nr, n_cols, nullptr, n_threads);
+            if (!pwrite_all(fd_out, out_chunk.data(), (size_t) nr * dst_row, hdr.lm_off + (uint64_t) r0 * dst_row)) abort();
+        }
+        hdr.lm_size = inkpack::align_up((uint64_t) n_rows * dst_row, inkpack::PAGE_ALIGN);
+    }
+
+    // -------------------------------------------------------------- Region 4: TOKEN_EMBD (raw IQ4_XS copy)
+    hdr.emb_off = hdr.lm_off + hdr.lm_size;
+    {
+        const SrcTensor & st_emb = src_map["token_embd.weight"];
+        hdr.emb_ggml_type = (uint32_t) st_emb.type;
+        hdr.emb_row_bytes = (uint32_t) ggml_row_size(st_emb.type, st_emb.ne[0]);
+        std::vector<uint8_t> buf(4u << 20);
+        uint64_t done = 0;
+        while (done < st_emb.nbytes) {
+            const size_t n = (size_t) std::min<uint64_t>(buf.size(), st_emb.nbytes - done);
+            if (!pread_all(fd_in, buf.data(), n, st_emb.foff + done)) abort();
+            if (!pwrite_all(fd_out, buf.data(), n, hdr.emb_off + done)) abort();
+            done += n;
+        }
+        hdr.emb_size = inkpack::align_up(st_emb.nbytes, inkpack::PAGE_ALIGN);
+    }
+
+    // -------------------------------------------------------------- Region 5: EMAP section + Directories + Header
+    uint64_t sec_cursor = hdr.emb_off + hdr.emb_size;
+    std::vector<inkpack::SectionEntry> sdir;
+    {
+        inkpack::SectionEntry se = {inkpack::TAG_EMAP, 0, sec_cursor, sizeof(inkpack::EmapSection)};
+        if (!pwrite_all(fd_out, &emap, sizeof(emap), sec_cursor)) abort();
+        sdir.push_back(se);
+        sec_cursor = inkpack::align_up(sec_cursor + sizeof(emap), inkpack::PAGE_ALIGN);
+    }
+    hdr.n_tensors = (uint32_t) tdir.size();
+    hdr.sec_dir_off = inkpack::align_up(hdr.tensor_dir_off + tdir.size() * sizeof(inkpack::TensorEntry), 64u);
+    hdr.n_sections = (uint32_t) sdir.size();
+    hdr.total_file_bytes = sec_cursor;
+    if (hdr.sec_dir_off + 64u * sizeof(inkpack::SectionEntry) > DIR_RESERVED_END) {
+        fprintf(stderr, "pack-contig: directory overflow\n"); return 1;
+    }
+    if (ftruncate(fd_out, (off_t) hdr.total_file_bytes) != 0) return 1;
+    if (!pwrite_all(fd_out, tdir.data(), tdir.size() * sizeof(inkpack::TensorEntry), hdr.tensor_dir_off)) return 1;
+    if (!pwrite_all(fd_out, sdir.data(), sdir.size() * sizeof(inkpack::SectionEntry), hdr.sec_dir_off)) return 1;
+    if (!pwrite_all(fd_out, &hdr, sizeof(hdr), 0)) return 1;
+
+    close(fd_out); close(fd_in);
+    gguf_free(g); ggml_free(meta);
+    fprintf(stderr, "pack-contig: DONE %s in %.2f s | file = %.3f GiB (res %.1f MiB, moe %.3f GiB [core %.2f GiB], lm %.1f MiB, emb %.1f MiB)\n",
+            out_path.c_str(), now_s() - t0, hdr.total_file_bytes / 1073741824.0,
+            hdr.res_size / 1048576.0, hdr.moe_size / 1073741824.0, core_bytes / 1073741824.0,
+            hdr.lm_size / 1048576.0, hdr.emb_size / 1048576.0);
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: ink-repack calib|inspect|pack|attach ...\n");
+        fprintf(stderr, "usage: ink-repack calib|inspect|pack|pack-contig|attach|verify-moe ...\n");
         return 1;
     }
     const std::string cmd = argv[1];
-    if (cmd == "calib")   return cmd_calib(argc, argv);
-    if (cmd == "inspect") return cmd_inspect(argc, argv);
-    if (cmd == "pack")    return cmd_pack(argc, argv);
-    if (cmd == "attach")  return cmd_attach(argc, argv);
+    if (cmd == "calib")       return cmd_calib(argc, argv);
+    if (cmd == "inspect")     return cmd_inspect(argc, argv);
+    if (cmd == "pack")        return cmd_pack(argc, argv);
+    if (cmd == "pack-contig") return cmd_pack_contig(argc, argv);
+    if (cmd == "attach")      return cmd_attach(argc, argv);
+    if (cmd == "verify-moe")  return cmd_verify_moe(argc, argv);
     fprintf(stderr, "unknown command '%s'\n", cmd.c_str());
     return 1;
 }
