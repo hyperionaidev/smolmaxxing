@@ -67,3 +67,12 @@ link_llama(ink-tok)
 
 add_executable(ink-vcfg-gen tools/ink_vcfg_gen.cpp)
 target_include_directories(ink-vcfg-gen PRIVATE src)
+
+add_executable(ink-server tools/ink_server.mm)
+target_link_libraries(ink-server PRIVATE inkling)
+link_llama(ink-server)
+target_compile_definitions(ink-server PRIVATE INK_SHADER_DIR="${INK_SHADER_DIR}")
+target_compile_options(ink-server PRIVATE -fobjc-arc -Wall -Wno-unused-function)
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+  target_compile_options(ink-server PRIVATE -mcpu=apple-m1)
+endif()
