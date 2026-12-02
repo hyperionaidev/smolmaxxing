@@ -9,6 +9,8 @@
 
 namespace ink {
 
+struct CalibData;
+
 struct Options {
     std::string model;               // GGUF path
     std::string shader_dir;          // dir with ggml_mv.metal and inkling.metal
@@ -46,6 +48,7 @@ public:
     int  n_vocab() const;                      // unpadded vocabulary (200058)
     int  pos() const;
     void set_dump(DumpFn fn);
+    void set_calib(CalibData * c);
     int  selftest();
     void report();                             // print optional study counters
     int  autotune(const std::string & out);    // kernel autotuning on real shapes; writes the tuning file                           // mat-mat vs mat-vec for every expert layout; returns failures
