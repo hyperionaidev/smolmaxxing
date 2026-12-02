@@ -1038,6 +1038,15 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 for (const auto & s : chat_session.additional_stops()) {
                     if (!s.empty()) req.stop.push_back(s);
                 }
+                // When thinking is explicitly disabled ("none" / -nothink) and no tools are active,
+                // prefill the Inkling text block header so the model skips <|content_thinking|> 100% of the time.
+                if (!req.enable_thinking && req.oai_tools.empty() &&
+                    prompt_text.find("<|message_user|>") != std::string::npos) {
+                    const std::string prefill_hdr = "<|message_model|><|content_text|>";
+                    prompt_text += prefill_hdr;
+                    common_chat_input prime = common_chat_input_tokenize(st.vocab, prefill_hdr);
+                    chat_session.feed(prime);
+                }
             }
         } catch (const std::exception & e) {
             fprintf(stderr, "[ink-server] common_chat_session init warning: %s (falling back)\n", e.what());
