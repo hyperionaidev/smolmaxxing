@@ -7,6 +7,7 @@
 
 #include "engine.h"
 #include "calib_data.h"
+#include "inkpack.h"
 #include "cpu_hybrid.h"
 
 #include "ggml.h"
@@ -963,9 +964,95 @@ struct Engine::Impl {
             }
             int32_t * tbl = (int32_t *) b_slot_tbl.contents;
             for (int i = 0; i < N_PHYS * N_EXPERT; ++i) tbl[i] = -1;
+            init_emap_mask(pb);
         }
         reset();
         return true;
+    }
+
+    // Optional expert pruning mask for GGUF A/B diagnostics (INK_EMAP_PACK or INK_PRUNE_CALIB + INK_PRUNE_BUDGET)
+    std::vector<uint8_t> emap_mask;
+    void init_emap_mask(float * pb) {
+        const char * emap_path = getenv("INK_EMAP_PACK");
+        const char * cal_path  = getenv("INK_PRUNE_CALIB");
+        const char * bud_str   = getenv("INK_PRUNE_BUDGET");
+        if (emap_path && emap_path[0]) {
+            int pfd = ::open(emap_path, O_RDONLY);
+            if (pfd < 0) { fprintf(stderr, "ink: INK_EMAP_PACK open failed: %s\n", emap_path); return; }
+            inkpack::InkPackHeader hdr = {};
+            if (pread(pfd, &hdr, sizeof(hdr), 0) == (ssize_t) sizeof(hdr) && hdr.magic == inkpack::MAGIC && hdr.n_sections > 0) {
+                std::vector<inkpack::SectionEntry> secs(hdr.n_sections);
+                if (pread(pfd, secs.data(), secs.size() * sizeof(inkpack::SectionEntry), (off_t) hdr.sec_dir_off) == (ssize_t)(secs.size() * sizeof(inkpack::SectionEntry))) {
+                    for (const auto & se : secs) {
+                        if (se.tag == inkpack::TAG_EMAP && se.size >= sizeof(inkpack::EmapSection)) {
+                            inkpack::EmapSection em = {};
+                            if (pread(pfd, &em, sizeof(em), (off_t) se.off) == (ssize_t) sizeof(em)) {
+                                emap_mask.assign(N_PHYS * N_EXPERT, 0);
+                                for (int ip = 0; ip < N_PHYS; ++ip) {
+                                    for (int k = 0; k < N_EXPERT; ++k) {
+                                        int16_t oe = em.orig_id[ip][k];
+                                        if (oe >= 0 && oe < N_EXPERT) emap_mask[ip * N_EXPERT + oe] = 1;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            ::close(pfd);
+        } else if (cal_path && cal_path[0] && bud_str && atoi(bud_str) > 0) {
+            CalibData cal;
+            std::string cerr;
+            if (!cal.load(cal_path, cerr)) { fprintf(stderr, "ink: INK_PRUNE_CALIB load failed: %s\n", cerr.c_str()); return; }
+            const int budget = std::min(N_PHYS * N_EXPERT, std::max(N_PHYS * N_USED, atoi(bud_str)));
+            const int min_ne = getenv("INK_PRUNE_MIN") ? std::max(N_USED, atoi(getenv("INK_PRUNE_MIN"))) : 40;
+            const int fixed_ne = getenv("INK_PRUNE_FIXED") ? atoi(getenv("INK_PRUNE_FIXED")) : 0;
+            int ne[N_PHYS];
+            std::vector<int> ord[N_PHYS];
+            std::vector<double> norm_imp[N_PHYS];
+            for (int ip = 0; ip < N_PHYS; ++ip) {
+                ord[ip].resize(N_EXPERT);
+                double tot = 0.0;
+                for (int e = 0; e < N_EXPERT; ++e) { ord[ip][e] = e; tot += cal.exp_energy[(size_t) ip * N_EXPERT + e] + 1e-12; }
+                std::sort(ord[ip].begin(), ord[ip].end(), [&](int a, int b) {
+                    return cal.exp_energy[(size_t) ip * N_EXPERT + a] > cal.exp_energy[(size_t) ip * N_EXPERT + b];
+                });
+                norm_imp[ip].resize(N_EXPERT);
+                for (int k = 0; k < N_EXPERT; ++k) norm_imp[ip][k] = (cal.exp_energy[(size_t) ip * N_EXPERT + ord[ip][k]] + 1e-12) / tot;
+                ne[ip] = fixed_ne > 0 ? std::min(N_EXPERT, fixed_ne) : std::min(N_EXPERT, min_ne);
+            }
+            if (fixed_ne == 0) {
+                int used = 0; for (int ip = 0; ip < N_PHYS; ++ip) used += ne[ip];
+                while (used < budget) {
+                    int best_l = -1; double best_s = -1.0;
+                    for (int ip = 0; ip < N_PHYS; ++ip) {
+                        if (ne[ip] >= N_EXPERT) continue;
+                        double lw = (ip < CORE_START || ip >= CORE_END) ? 1.15 : 1.00;
+                        double s = lw * norm_imp[ip][ne[ip]];
+                        if (s > best_s) { best_s = s; best_l = ip; }
+                    }
+                    if (best_l < 0) break;
+                    ne[best_l]++; used++;
+                }
+            }
+            emap_mask.assign(N_PHYS * N_EXPERT, 0);
+            for (int ip = 0; ip < N_PHYS; ++ip)
+                for (int k = 0; k < ne[ip]; ++k) emap_mask[ip * N_EXPERT + ord[ip][k]] = 1;
+        }
+        if (!emap_mask.empty()) {
+            int tot = 0, l0 = 0, core_tot = 0;
+            for (int ip = 0; ip < N_PHYS; ++ip) {
+                int lc = 0;
+                for (int e = 0; e < N_EXPERT; ++e) {
+                    if (emap_mask[ip * N_EXPERT + e]) lc++;
+                    else if (pb) pb[ip * N_EXPERT + e] = -1e20f;
+                }
+                tot += lc; if (ip == 0) l0 = lc; if (ip >= CORE_START && ip < CORE_END) core_tot += lc;
+            }
+            fprintf(stderr, "ink: EMAP pruning mask active: %d/%d experts kept (L00=%d, core_avg=%.1f)\n",
+                    tot, N_PHYS * N_EXPERT, l0, core_tot / 12.0);
+        }
     }
 
     void reset() {
@@ -2417,7 +2504,8 @@ struct Engine::Impl {
             float prob[N_EXPERT], sel[N_EXPERT]; int order[N_EXPERT];
             for (int x = 0; x < N_EXPERT; ++x) {
                 prob[x] = 1.0f / (1.0f + expf(-lg[x]));
-                sel[x] = (!allowed.empty() && !allowed[x]) ? -1e30f : (prob[x] + (bias ? bias[x] : 0.0f));
+                const bool masked = (!allowed.empty() && !allowed[x]) || (!emap_mask.empty() && !emap_mask[ip * N_EXPERT + x]);
+                sel[x] = masked ? -1e30f : (prob[x] + (bias ? bias[x] : 0.0f));
                 if (T == 1 && cache_prior > 0.0f) {
                     auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + x);
                     if (it != gr.slot_of.end() && gr.pending[it->second].load() == 0) sel[x] += cache_prior;
