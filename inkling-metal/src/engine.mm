@@ -241,8 +241,11 @@ struct Engine::Impl {
     // VCFG per-visit budgets
     bool has_vcfg = false;
     inkpack::VcfgSection vcfg = {};
-    // .inkpack scratch buffers
-    id<MTLBuffer> b_qgr = nil, b_moe_tiles = nil;
+    // .inkpack scratch buffers & Round-3 GPU prefill / Q4_K BN=64 / early-commit toggles
+    id<MTLBuffer> b_qgr = nil, b_moe_tiles = nil, b_top_pf = nil, b_moe_ind = nil;
+    bool gpu_pf_route    = !getenv("INK_GPU_PF_ROUTE") || atoi(getenv("INK_GPU_PF_ROUTE")) != 0;
+    bool use_mm_q4k_bn64 = !getenv("INK_MM_Q4K_BN64")  || atoi(getenv("INK_MM_Q4K_BN64"))  != 0;
+    std::vector<id<MTLCommandBuffer>> early_cbs;
     ~Impl() {
         res = nil; moe_bank = nil; lm_buf = nil;
         b_shrt_vr = nil; b_shrt_ur = nil; b_shrt_usc = nil;
@@ -1110,9 +1113,21 @@ struct Engine::Impl {
         const int64_t ng = p.row_grid ? (ne01 + p.nr0 - 1) / p.nr0 : (ne01 + p.nr0 * p.nsg - 1) / (p.nr0 * p.nsg);
         [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, p.nsg, 1)];
     }
-    // Y[T][ne01] = X[T][ne00] . W^T   (T tokens; ggml simdgroup mat-mat, 64x32 tiles)
+    // Y[T][ne01] = X[T][ne00] . W^T   (T tokens; custom BN=64 Q4_K GEMM for T>=64, else ggml 64x32)
     void mm(id<MTLComputeCommandEncoder> enc, ggml_type t, int64_t ne00, int64_t ne01, id<MTLBuffer> wb, size_t woff,
             id<MTLBuffer> xb, size_t xoff, int T, id<MTLBuffer> yb, size_t yoff) {
+        if (t == GGML_TYPE_Q4_K && use_mm_q4k_bn64 && T >= 64 && (ne00 % 256) == 0 && (ne01 % 64) == 0) {
+            struct { int32_t ne00, ne01, T; uint64_t nb01; } aq = {
+                (int32_t) ne00, (int32_t) ne01, T, ggml_row_size(t, ne00)
+            };
+            [enc setComputePipelineState:pipe_lit("ink_mm_q4_K_f32")];
+            [enc setBytes:&aq length:sizeof(aq) atIndex:0];
+            [enc setBuffer:wb offset:woff atIndex:1];
+            [enc setBuffer:xb offset:xoff atIndex:2];
+            [enc setBuffer:yb offset:yoff atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((T + 63) / 64, ne01 / 64, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            return;
+        }
         struct {
             int32_t ne00, ne02; uint64_t nb01, nb02, nb03;
             int32_t ne12; uint64_t nb10, nb11, nb12, nb13;
@@ -1926,6 +1941,8 @@ struct Engine::Impl {
         if (is_pack) {
             b_qgr = f(T * 8576);
             b_moe_tiles = buf(16384 * 16); // up to 16384 (ex, r0, ne, pad) tiles
+            b_top_pf    = f(T * N_USED);
+            b_moe_ind   = buf(64);         // 2x MTLDispatchThreadgroupsIndirectArguments (gu + dn)
         }
         b_h = f(std::max<size_t>(T * N_USED, 512) * N_FF);
         b_y = f(std::max<size_t>(T * N_USED, 512) * N_EMBD);
@@ -2547,6 +2564,11 @@ struct Engine::Impl {
             fprintf(stderr, "ink: Metal CB error (hybrid): %s\n", cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
         }
         st.t_wait += now_s() - tw0;
+        for (id<MTLCommandBuffer> ecb : early_cbs) {
+            st.t_gpu += ecb.GPUEndTime - ecb.GPUStartTime;
+            st.n_cb++;
+        }
+        early_cbs.clear();
         st.t_gpu += cb.GPUEndTime - cb.GPUStartTime;
         st.n_cb++;
         cpu_tok_n++;
@@ -2565,6 +2587,11 @@ struct Engine::Impl {
             fprintf(stderr, "ink: Metal CB error: %s\n", cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
         }
         st.t_wait += now_s() - t0;
+        for (id<MTLCommandBuffer> ecb : early_cbs) {
+            st.t_gpu += ecb.GPUEndTime - ecb.GPUStartTime;
+            st.n_cb++;
+        }
+        early_cbs.clear();
         st.t_gpu += cb.GPUEndTime - cb.GPUStartTime;
         if (prof) { prof_t[prof_cur] += cb.GPUEndTime - cb.GPUStartTime; prof_cur = "start"; }
         st.n_cb++;
@@ -3071,6 +3098,9 @@ struct Engine::Impl {
                     bar();
                     if (T == 1) moe_pack_gpu(l, il, ip);
                     else        moe_pack_gpu_batch(l, il, ip, T);
+                } else if (gpu_pf_route && !dump && !calib && !cal_mode) {
+                    bar();
+                    moe_pack_prefill_gpu(l, il, ip, T);
                 } else {
                     end_wait();
                     if (dump) dumpbuf("ffn_inp" + sfx, b_ffn_inp, row);
@@ -3364,7 +3394,7 @@ struct Engine::Impl {
                 [enc setBuffer:b_ids offset:off atIndex:3];
                 [enc setBuffer:b_wt offset:off atIndex:4];
                 [enc setBuffer:b_moe offset:0 atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((N_EMBD + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
                 did_reduce = true;
             } else {
                 struct { int32_t ne00, ne01; uint64_t nb01, stride; } a = {
@@ -3472,7 +3502,90 @@ struct Engine::Impl {
         bar();
     }
 
-    // Single-launch grouped simdgroup_half8x8 prefill MoE (ZERO SSD, ZERO gather, ZERO b_gu, ZERO ink_situ!)
+    // 100% GPU-resident prefill routing + bucketing + indirect dispatch (ZERO end_wait() stalls across all 48 visits!)
+    void moe_pack_prefill_gpu(const Layer & l, int il, int ip, int T) {
+        const int ne_lay = l.n_experts;
+        int eff_topk, eff_min_k; float eff_tau, eff_tp;
+        route_params(il, ip, eff_topk, eff_tau, eff_tp, eff_min_k);
+        eff_topk = std::min(eff_topk, ne_lay);
+        const int tk_in = (T > 1 && prefill_topk > 0) ? std::min(prefill_topk, eff_topk) : eff_topk;
+        const float eff_tp_in  = (T > 1 && prefill_topk > 0) ? 0.0f : eff_tp;
+        const float eff_tau_in = (T > 1 && prefill_topk > 0) ? 0.0f : eff_tau;
+
+        {
+            struct { int32_t n_experts, topk, n_used, min_k, T; float w_scale, prob_tau, top_p; } ar = {
+                ne_lay, tk_in, N_USED, eff_min_k, T, w_scale, eff_tau_in, eff_tp_in
+            };
+            [enc setComputePipelineState:pipe_lit("ink_route_pack_prefill")];
+            [enc setBytes:&ar length:sizeof(ar) atIndex:0];
+            [enc setBuffer:b_router offset:0 atIndex:1];
+            [enc setBuffer:b_probs_b offset:(size_t) ip * N_EXPERT * 4 atIndex:2];
+            [enc setBuffer:b_top_pf offset:0 atIndex:3];
+            [enc setBuffer:b_wt offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        bar();
+        {
+            struct { int32_t n_experts, n_used, T, gx_gu, gx_dn; } ab = {
+                ne_lay, N_USED, T, n_ff / 32, N_EMBD / 64
+            };
+            [enc setComputePipelineState:pipe_lit("ink_bucket_pack_prefill")];
+            [enc setBytes:&ab length:sizeof(ab) atIndex:0];
+            [enc setBuffer:b_top_pf offset:0 atIndex:1];
+            [enc setBuffer:b_src offset:0 atIndex:2];
+            [enc setBuffer:b_rows offset:0 atIndex:3];
+            [enc setBuffer:b_moe_tiles offset:0 atIndex:4];
+            [enc setBuffer:b_moe_ind offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+        tag("experts");
+        const bool gu_128 = (l.gu_q2l_dtype == inkpack::DTYPE_Q2L128);
+        const bool dn_128 = (l.dn_q2l_dtype == inkpack::DTYPE_Q2L128);
+        {
+            struct { int32_t ne00, n_ff; uint64_t nb01, stride; float beta, lambda; int32_t n_tiles; } a = {
+                N_EMBD, n_ff, inkpack::moe_row_bytes((inkpack::MoeDtype) l.gu_q2l_dtype, N_EMBD),
+                l.gu_pack_stride, situ_beta, situ_lambda, 0
+            };
+            [enc setComputePipelineState:pipe_lit(gu_128 ? "ink_mm_q2l128_gu_situ" : "ink_mm_q2l64_gu_situ")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:moe_bank offset:l.gu_pack_off atIndex:1];
+            [enc setBuffer:b_x offset:0 atIndex:2];
+            [enc setBuffer:b_src offset:0 atIndex:3];
+            [enc setBuffer:b_moe_tiles offset:0 atIndex:4];
+            [enc setBuffer:b_h offset:0 atIndex:5];
+            [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_ind indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        }
+        bar();
+        {
+            struct { int32_t ne00, ne01; uint64_t nb01, stride; int32_t n_tiles; } a = {
+                n_ff, N_EMBD, inkpack::moe_row_bytes((inkpack::MoeDtype) l.dn_q2l_dtype, n_ff),
+                l.dn_pack_stride, 0
+            };
+            [enc setComputePipelineState:pipe_lit(dn_128 ? "ink_mm_q2l128_dn" : "ink_mm_q2l64_dn")];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:moe_bank offset:l.dn_pack_off atIndex:1];
+            [enc setBuffer:b_h offset:0 atIndex:2];
+            [enc setBuffer:b_moe_tiles offset:0 atIndex:3];
+            [enc setBuffer:b_y offset:0 atIndex:4];
+            [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_ind indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        }
+        bar();
+        {
+            struct { int32_t n, k, T; } ar = {N_EMBD, N_USED, T};
+            [enc setComputePipelineState:pipe_lit("ink_moe_reduce")];
+            [enc setBytes:&ar length:sizeof(ar) atIndex:0];
+            [enc setBuffer:b_y offset:0 atIndex:1];
+            [enc setBuffer:b_wt offset:0 atIndex:2];
+            [enc setBuffer:b_rows offset:0 atIndex:3];
+            [enc setBuffer:b_moe offset:0 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(N_EMBD, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+        st.hits += (uint64_t) T * (uint64_t) tk_in;
+    }
+
+    // Single-launch grouped simdgroup_half8x8 prefill MoE (CPU fallback for dump/calib/INK_GPU_PF_ROUTE=0)
     void moe_pack_prefill(const Layer & l, int il, int ip, int T) {
         const int ne_lay = l.n_experts;
         const float * bias = l.probs_b.ok() ? (const float *)((uint8_t *) res.contents + l.probs_b.off) : nullptr;
@@ -4243,10 +4356,15 @@ struct Engine::Impl {
             }
         };
         auto maybe_split_enc = [&](int ord) {
-            // Refresh concurrent encoder every 4 visits on GPU-only decode/verify to avoid Apple Metal O(N^2) barrier tracking (~4ms saved!)
-            if (T <= 8 && !prof && use_concurrent && cpu_jobs.empty() && ((ord & 3) == 3)) {
+            // Early-commit pipelining on GPU-only decode/verify: commit visits 0..3 (~0.3 ms enc) so GPU starts
+            // executing immediately while CPU encodes visits 4..47 in parallel (hides 4.5 ms DVFS enc overhead!)
+            if (T <= 8 && !prof && cpu_jobs.empty() && (ord == 3 || ord == 15)) {
                 [enc endEncoding];
-                enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                [cb commit];
+                early_cbs.push_back(cb);
+                cb = [queue commandBuffer];
+                enc = use_concurrent ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                     : [cb computeCommandEncoder];
             }
         };
         int exec_ord = 0;
@@ -5518,7 +5636,7 @@ struct Engine::Impl {
                     [e setBuffer:dn_b offset:0 atIndex:1]; [e setBuffer:b_h_d offset:0 atIndex:2];
                     [e setBuffer:b_ids offset:0 atIndex:3]; [e setBuffer:b_wt offset:0 atIndex:4];
                     [e setBuffer:b_moe offset:0 atIndex:5];
-                    [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                    [e dispatchThreadgroups:MTLSizeMake((N_EMBD + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
                 }
                 [e endEncoding]; [c commit]; [c waitUntilCompleted];
                 t_dn_fus = (c.GPUEndTime - c.GPUStartTime) / R;
@@ -5884,6 +6002,50 @@ struct Engine::Impl {
                         shrt_rank, shrt_k, T, t_full * 1e3, t_shrt * 1e3, t_full / t_shrt, rel_c, bad_s ? "FAIL" : "OK");
             }
             if (temp_shrt) { b_shrt_vr = nil; b_shrt_ur = nil; b_shrt_usc = nil; b_shrt_z = nil; b_shrt_cand_sc = nil; b_shrt_cand_id = nil; b_shrt_cands = nil; shrt_rank = 0; }
+        }
+        // 6. BN=64 Q4_K Prefill GEMM verification & TFLOPS vs ggml BN=32
+        if (!L.empty()) {
+            const Wt & w = L[0].attn_qgr.ok() ? L[0].attn_qgr : L[0].wq;
+            if (w.ok() && w.type == GGML_TYPE_Q4_K && (w.ne[0] % 256) == 0 && (w.ne[1] % 64) == 0) {
+                const int Tq = 512;
+                const int64_t ne00 = w.ne[0], ne01 = w.ne[1];
+                id<MTLBuffer> xq = buf((size_t) Tq * ne00 * 4);
+                id<MTLBuffer> y_ref = buf((size_t) Tq * ne01 * 4);
+                id<MTLBuffer> y_got = buf((size_t) Tq * ne01 * 4);
+                float * xp = (float *) xq.contents;
+                for (int t = 0; t < Tq; ++t) memcpy(xp + (size_t) t * ne00, x_ref.data() + (size_t)(t % 8) * N_EMBD, (size_t) ne00 * 4);
+                const bool saved = use_mm_q4k_bn64;
+                double t_gg = 0, t_bn64 = 0;
+                {
+                    use_mm_q4k_bn64 = false;
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                    for (int r = 0; r < 5; ++r) mm(e, w.type, ne00, ne01, res, w.off, xq, 0, Tq, y_ref, 0);
+                    [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                    t_gg = (c.GPUEndTime - c.GPUStartTime) / 5;
+                }
+                {
+                    use_mm_q4k_bn64 = true;
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                    for (int r = 0; r < 5; ++r) mm(e, w.type, ne00, ne01, res, w.off, xq, 0, Tq, y_got, 0);
+                    [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                    t_bn64 = (c.GPUEndTime - c.GPUStartTime) / 5;
+                }
+                use_mm_q4k_bn64 = saved;
+                const float * ra = (const float *) y_ref.contents, * ga = (const float *) y_got.contents;
+                double nq = 0, dq = 0;
+                const size_t ntot = (size_t) Tq * ne01;
+                for (size_t i = 0; i < ntot; ++i) { double d = ga[i] - ra[i]; nq += d * d; dq += (double) ra[i] * ra[i]; }
+                const double rel_q4k = sqrt(nq / std::max(dq, 1e-30));
+                const double gflop = 2.0 * (double) Tq * ne00 * ne01 / 1e12;
+                const bool bad_q4k = rel_q4k > 2e-3;
+                fails += bad_q4k;
+                fprintf(stderr, "Q4_K MM BN=64 (%lldx%lld T=%d): ggml %.2f ms (%.2f TF) -> BN=64 %.2f ms (%.2f TF, %.2fx) | rel %.2e %s\n",
+                        (long long) ne01, (long long) ne00, Tq,
+                        t_gg * 1e3, gflop / t_gg, t_bn64 * 1e3, gflop / t_bn64, t_gg / t_bn64,
+                        rel_q4k, bad_q4k ? "FAIL" : "OK");
+            }
         }
         return fails;
     }

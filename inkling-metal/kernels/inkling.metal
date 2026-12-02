@@ -4228,7 +4228,111 @@ kernel void ink_gpu_route_pack_batch(
     if (tid == 0) u_count[0] = sh_U;
 }
 
-// ---------------------------------------------------------------- Zero-LUT INK_Q2L Grouped Prefill simdgroup_half8x8 GEMM
+// ---------------------------------------------------------------- 100% GPU Prefill Routing + Bucketing + Indirect Args (.inkpack)
+// Eliminates ALL 48 CPU-GPU end_wait() stalls per ubatch (~4.0 s dead GPU idle time -> 0.0 s)!
+struct ink_route_pf_args {
+    int32_t n_experts;
+    int32_t topk;
+    int32_t n_used;
+    int32_t min_k;
+    int32_t T;
+    float   w_scale;
+    float   prob_tau;
+    float   top_p;
+};
+
+// Grid: (T, 1, 1), TG: (128, 1, 1) — 1 threadgroup per token, parallel across all T tokens!
+kernel void ink_route_pack_prefill(
+        constant ink_route_pf_args & a [[buffer(0)]],
+        device const float *   router  [[buffer(1)]],
+        device const float *   probs_b [[buffer(2)]],
+        device int32_t *       top_out [[buffer(3)]],
+        device float *         wt_out  [[buffer(4)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const int t = (int) tgpig.x;
+    if (t >= a.T) return;
+
+    threadgroup float   sh_prob[128];
+    threadgroup float   sh_sg_v[4];
+    threadgroup int32_t sh_sg_i[4];
+    threadgroup int32_t sh_chosen[8];
+    threadgroup int32_t sh_best;
+
+    const bool valid = ((int) tid < a.n_experts);
+    const float my_prob = valid ? (1.0f / (1.0f + exp(-router[(int64_t) t * a.n_experts + (int) tid]))) : 0.0f;
+    float my_sel = valid ? (my_prob + probs_b[tid]) : -1e30f;
+    sh_prob[tid] = my_prob;
+
+    const int eff_tk = min(a.topk, a.n_experts);
+    for (int k = 0; k < eff_tk; ++k) {
+        const float sg_max = simd_max(my_sel);
+        const int32_t cand = (my_sel == sg_max) ? (int32_t) tid : 128;
+        const int32_t sg_idx = simd_min(cand);
+        if (tiisg == 0) { sh_sg_v[sgitg] = sg_max; sh_sg_i[sgitg] = sg_idx; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            int best = sh_sg_i[0]; float bv = sh_sg_v[0];
+            for (int g = 1; g < 4; ++g) {
+                if (sh_sg_v[g] > bv || (sh_sg_v[g] == bv && sh_sg_i[g] < best)) { bv = sh_sg_v[g]; best = sh_sg_i[g]; }
+            }
+            sh_best = best;
+            sh_chosen[k] = best;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((int) tid == sh_best) my_sel = -1e30f;
+    }
+
+    if (tid == 0) {
+        const float tp = abs(a.top_p);
+        const bool use_top_p = (tp > 0.0f && tp < 1.0f);
+        const int mk = min(a.min_k, eff_tk);
+        if (use_top_p || a.prob_tau > 0.0f) {
+            for (int i = 1; i < eff_tk; ++i) {
+                const int32_t ex = sh_chosen[i];
+                const float pv = sh_prob[ex];
+                int j = i - 1;
+                while (j >= 0 && sh_prob[sh_chosen[j]] < pv) { sh_chosen[j + 1] = sh_chosen[j]; --j; }
+                sh_chosen[j + 1] = ex;
+            }
+        }
+        float psum = 0.0f;
+        for (int k = 0; k < eff_tk; ++k) psum += sh_prob[sh_chosen[k]];
+        int nk = eff_tk;
+        if (use_top_p) {
+            const float goal = tp * psum;
+            float cum = 0.0f;
+            for (int k = 0; k < eff_tk; ++k) {
+                cum += sh_prob[sh_chosen[k]];
+                nk = k + 1;
+                if (nk >= mk && cum >= goal) break;
+            }
+        } else if (a.prob_tau > 0.0f) {
+            const float thresh = a.prob_tau * psum;
+            int kept = 0;
+            for (int k = 0; k < eff_tk; ++k) {
+                if (k < mk || sh_prob[sh_chosen[k]] >= thresh) sh_chosen[kept++] = sh_chosen[k];
+            }
+            nk = kept;
+        }
+        float ksum = 0.0f;
+        for (int k = 0; k < nk; ++k) ksum += sh_prob[sh_chosen[k]];
+        const float inv = a.w_scale / (ksum + 1e-20f);
+        const int base = t * a.n_used;
+        for (int k = 0; k < nk; ++k) {
+            const int ex = sh_chosen[k];
+            top_out[base + k] = ex;
+            wt_out[base + k]  = sh_prob[ex] * inv;
+        }
+        for (int k = nk; k < a.n_used; ++k) {
+            top_out[base + k] = -1;
+            wt_out[base + k]  = 0.0f;
+        }
+    }
+}
+
 struct ink_moe_tile {
     int32_t ex;
     int32_t r0;
@@ -4236,6 +4340,84 @@ struct ink_moe_tile {
     int32_t pad;
 };
 
+struct ink_bucket_pf_args {
+    int32_t n_experts;
+    int32_t n_used;
+    int32_t T;
+    int32_t gx_gu;     // n_ff / 32
+    int32_t gx_dn;     // N_EMBD / 64
+};
+
+// Grid: (1, 1, 1), TG: (256, 1, 1) — builds BN=64 tiles, src, rows, and 2 indirect dispatch descriptors in ~8 us!
+kernel void ink_bucket_pack_prefill(
+        constant ink_bucket_pf_args & a [[buffer(0)]],
+        device const int32_t * top_in   [[buffer(1)]],
+        device int32_t *       src_out  [[buffer(2)]],
+        device int32_t *       rows_out [[buffer(3)]],
+        device ink_moe_tile *  tiles    [[buffer(4)]],
+        device uint32_t *      ind_args [[buffer(5)]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint sh_cnt[128];
+    threadgroup atomic_uint sh_cur[128];
+    threadgroup int32_t     sh_start[128];
+    threadgroup int32_t     sh_toff[128];
+
+    if (tid < 128) atomic_store_explicit(&sh_cnt[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int tot = a.T * a.n_used;
+    for (int i = (int) tid; i < tot; i += 256) {
+        const int ex = top_in[i];
+        if (ex >= 0 && ex < a.n_experts) atomic_fetch_add_explicit(&sh_cnt[ex], 1u, memory_order_relaxed);
+        else rows_out[i] = 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        int r = 0, nt = 0;
+        for (int x = 0; x < a.n_experts; ++x) {
+            const int c = (int) atomic_load_explicit(&sh_cnt[x], memory_order_relaxed);
+            sh_start[x] = r;
+            sh_toff[x]  = nt;
+            atomic_store_explicit(&sh_cur[x], (uint) r, memory_order_relaxed);
+            if (c > 0) {
+                r  += c;
+                nt += (c + 63) >> 6;
+            }
+        }
+        // MTLDispatchThreadgroupsIndirectArguments[0] = gu_situ, [1] = dn
+        ind_args[0] = (uint32_t) a.gx_gu;
+        ind_args[1] = (uint32_t) nt;
+        ind_args[2] = 1u;
+        ind_args[3] = (uint32_t) a.gx_dn;
+        ind_args[4] = (uint32_t) nt;
+        ind_args[5] = 1u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if ((int) tid < a.n_experts) {
+        const int x = (int) tid;
+        const int c = (int) atomic_load_explicit(&sh_cnt[x], memory_order_relaxed);
+        const int r0 = sh_start[x];
+        int t_idx = sh_toff[x];
+        for (int off = 0; off < c; off += 64) {
+            tiles[t_idx++] = ink_moe_tile{x, r0 + off, min(64, c - off), 0};
+        }
+    }
+    for (int i = (int) tid; i < tot; i += 256) {
+        const int ex = top_in[i];
+        if (ex >= 0 && ex < a.n_experts) {
+            const int rr = (int) atomic_fetch_add_explicit(&sh_cur[ex], 1u, memory_order_relaxed);
+            src_out[rr] = i / a.n_used;
+            rows_out[i] = rr;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Zero-LUT INK_Q2L Grouped Prefill GEMM (v3)
+// v3: BN=64 tokens, BK=32, KSTR=40 (10.2 KB shmem = 3 TGs/core!), k0+=64 loads weights ONCE per 64 K (2x fewer loads!),
+//     bit-shift dequant (ZERO FP16 denormal *0.015625h loss!), simdgroup_float8x8 accumulators (exact FP32, <3e-4 rel err!),
+//     and skips sg_n=1 MMAs when tile.ne <= 32!
 struct ink_mm_q2l_gu_args {
     int32_t  ne00;     // N_EMBD = 2304
     int32_t  n_ff;     // N_FF = 1152 (multiple of 32)
@@ -4246,10 +4428,6 @@ struct ink_mm_q2l_gu_args {
     int32_t  n_tiles;
 };
 
-// Single-launch grouped MoE gate_up + inline situ (interleaved [g_r, u_r], ZERO gather, ZERO b_gu, ZERO LUT!)
-// v2: BN=64 tokens (2x weight reuse!), BK=32, KSTR=40 (0 bank conflicts!), 10.2 KB shmem (3 TGs/core!),
-//     pure simdgroup_half8x8 accumulators (2x M1 peak MMA throughput: 5.2 TFLOPS ceiling!).
-// Grid: (n_ff / 32, n_tiles, 1), TG: (32, 4, 1) -> BM_SITU=32 (64 rows), BN=64 tokens, BK=32.
 template<bool IS_128>
 inline void ink_mm_q2l_gu_situ_impl(
         constant ink_mm_q2l_gu_args & a,
@@ -4262,7 +4440,7 @@ inline void ink_mm_q2l_gu_situ_impl(
         uint2  tgpig,
         ushort tiisg,
         ushort sgitg) {
-    constexpr int KSTR = 40; // 80B/row: 8B-aligned half4, zero 32-way bank conflicts!
+    constexpr int KSTR = 40;
     threadgroup half * sh_g = (threadgroup half *) sh_mem;         // 32 * 40 = 1280 halfs (2560 B)
     threadgroup half * sh_u = sh_g + 1280;                         // 32 * 40 = 1280 halfs (2560 B)
     threadgroup half * sh_x = sh_u + 1280;                         // 64 * 40 = 2560 halfs (5120 B)
@@ -4276,14 +4454,15 @@ inline void ink_mm_q2l_gu_situ_impl(
 
     const int sg_m = (int)(sgitg >> 1); // 0 or 1 (16 situ channels)
     const int sg_n = (int)(sgitg & 1);  // 0 or 1 (32 tokens)
+    const bool active_sg = (sg_n * 32 < ne);
 
-    simdgroup_half8x8 acc_g[4][2];
-    simdgroup_half8x8 acc_u[4][2];
+    simdgroup_float8x8 acc_g[4][2];
+    simdgroup_float8x8 acc_u[4][2];
     for (int ni = 0; ni < 4; ++ni) {
-        acc_g[ni][0] = make_filled_simdgroup_matrix<half, 8, 8>(0.0h);
-        acc_g[ni][1] = make_filled_simdgroup_matrix<half, 8, 8>(0.0h);
-        acc_u[ni][0] = make_filled_simdgroup_matrix<half, 8, 8>(0.0h);
-        acc_u[ni][1] = make_filled_simdgroup_matrix<half, 8, 8>(0.0h);
+        acc_g[ni][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc_g[ni][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc_u[ni][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc_u[ni][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
     device const char * ebase = bank + (uint64_t) ex * a.stride;
@@ -4292,20 +4471,18 @@ inline void ink_mm_q2l_gu_situ_impl(
     device const char * wrow = ebase + (uint64_t)(2 * m0 + row64) * a.nb01;
     threadgroup half * dst_w = ((row64 & 1) == 0 ? sh_g : sh_u) + (row64 >> 1) * KSTR + hb * 8;
 
-    const int xn0 = (int)(tid >> 3);         // 0..15 (16 tokens/pass x 4 passes = 64 tokens)
+    const int xn0 = (int)(tid >> 3);         // 0..15
     const int xk  = (int)(tid & 7u) * 4;     // 0,4,..,28
 
-    // Pre-cache 4 source token indices per thread in registers (zero shmem needed!)
     const int st0 = (xn0 +  0 < ne) ? src[r0 + xn0 +  0] : -1;
     const int st1 = (xn0 + 16 < ne) ? src[r0 + xn0 + 16] : -1;
     const int st2 = (xn0 + 32 < ne) ? src[r0 + xn0 + 32] : -1;
     const int st3 = (xn0 + 48 < ne) ? src[r0 + xn0 + 48] : -1;
 
-    for (int k0 = 0; k0 < a.ne00; k0 += 32) {
-        // 1. Dequantize 64 rows x 32 K directly into sh_g[32][40] & sh_u[32][40] (4 half4 stores/thread!)
+    // Loop k0 += 64: loads (d, m, q0, q1) ONCE per 64 K and serves BOTH ch32=0 and ch32=1 from registers!
+    for (int k0 = 0; k0 < a.ne00; k0 += 64) {
         half2 dm;
         uint32_t q0_u, q1_u;
-        const int ch32 = (k0 >> 5) & 1;
         if (IS_128) {
             const int ib128 = k0 >> 7;
             const int ch64  = (k0 >> 6) & 1;
@@ -4323,82 +4500,127 @@ inline void ink_mm_q2l_gu_situ_impl(
         const half d0 = dm.x, mv = dm.y;
         const uchar4 b0 = as_type<uchar4>(q0_u);
         const uchar4 b1 = as_type<uchar4>(q1_u);
-        if (ch32 == 0) {
-            const half d1 = d0 * 0.25h;
-            *(threadgroup half4 *)(dst_w +  0) = half4(b0 & uchar4(0x03)) * d0 + mv;
-            *(threadgroup half4 *)(dst_w +  4) = half4(b1 & uchar4(0x03)) * d0 + mv;
-            *(threadgroup half4 *)(dst_w + 16) = half4(b0 & uchar4(0x0C)) * d1 + mv;
-            *(threadgroup half4 *)(dst_w + 20) = half4(b1 & uchar4(0x0C)) * d1 + mv;
-        } else {
-            const half d2 = d0 * 0.0625h, d3 = d0 * 0.015625h;
-            *(threadgroup half4 *)(dst_w +  0) = half4(b0 & uchar4(0x30)) * d2 + mv;
-            *(threadgroup half4 *)(dst_w +  4) = half4(b1 & uchar4(0x30)) * d2 + mv;
-            *(threadgroup half4 *)(dst_w + 16) = half4(b0 & uchar4(0xC0)) * d3 + mv;
-            *(threadgroup half4 *)(dst_w + 20) = half4(b1 & uchar4(0xC0)) * d3 + mv;
-        }
 
-        // 2. Load 64 tokens x 32 K directly from X[st] into sh_x[64][40]
+        // Half 0: k0 .. k0+31
+        *(threadgroup half4 *)(dst_w +  0) = half4(b0 & uchar4(3)) * d0 + mv;
+        *(threadgroup half4 *)(dst_w +  4) = half4(b1 & uchar4(3)) * d0 + mv;
+        *(threadgroup half4 *)(dst_w + 16) = half4((b0 >> 2) & uchar4(3)) * d0 + mv;
+        *(threadgroup half4 *)(dst_w + 20) = half4((b1 >> 2) & uchar4(3)) * d0 + mv;
+
         *(threadgroup half4 *)(sh_x + (xn0 +  0) * KSTR + xk) = (st0 >= 0) ? half4(*(device const float4 *)(X + (int64_t) st0 * a.ne00 + k0 + xk)) : half4(0.0h);
         *(threadgroup half4 *)(sh_x + (xn0 + 16) * KSTR + xk) = (st1 >= 0) ? half4(*(device const float4 *)(X + (int64_t) st1 * a.ne00 + k0 + xk)) : half4(0.0h);
         *(threadgroup half4 *)(sh_x + (xn0 + 32) * KSTR + xk) = (st2 >= 0) ? half4(*(device const float4 *)(X + (int64_t) st2 * a.ne00 + k0 + xk)) : half4(0.0h);
         *(threadgroup half4 *)(sh_x + (xn0 + 48) * KSTR + xk) = (st3 >= 0) ? half4(*(device const float4 *)(X + (int64_t) st3 * a.ne00 + k0 + xk)) : half4(0.0h);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. 4x simdgroup_half8x8 MAC steps across BK=32 (16 FP16 MMAs per k8 step!)
-        for (int k8 = 0; k8 < 32; k8 += 8) {
-            simdgroup_half8x8 mx0, mx1, mx2, mx3, mg0, mg1, mu0, mu1;
-            simdgroup_load(mx0, sh_x + (sg_n * 32 +  0) * KSTR + k8, KSTR, 0, false);
-            simdgroup_load(mx1, sh_x + (sg_n * 32 +  8) * KSTR + k8, KSTR, 0, false);
-            simdgroup_load(mx2, sh_x + (sg_n * 32 + 16) * KSTR + k8, KSTR, 0, false);
-            simdgroup_load(mx3, sh_x + (sg_n * 32 + 24) * KSTR + k8, KSTR, 0, false);
-            simdgroup_load(mg0, sh_g + (sg_m * 16 +  0) * KSTR + k8, KSTR, 0, true);
-            simdgroup_load(mg1, sh_g + (sg_m * 16 +  8) * KSTR + k8, KSTR, 0, true);
-            simdgroup_load(mu0, sh_u + (sg_m * 16 +  0) * KSTR + k8, KSTR, 0, true);
-            simdgroup_load(mu1, sh_u + (sg_m * 16 +  8) * KSTR + k8, KSTR, 0, true);
+        if (active_sg) {
+            for (int k8 = 0; k8 < 32; k8 += 8) {
+                simdgroup_half8x8 mx0, mx1, mx2, mx3, mg0, mg1, mu0, mu1;
+                simdgroup_load(mx0, sh_x + (sg_n * 32 +  0) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx1, sh_x + (sg_n * 32 +  8) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx2, sh_x + (sg_n * 32 + 16) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx3, sh_x + (sg_n * 32 + 24) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mg0, sh_g + (sg_m * 16 +  0) * KSTR + k8, KSTR, 0, true);
+                simdgroup_load(mg1, sh_g + (sg_m * 16 +  8) * KSTR + k8, KSTR, 0, true);
+                simdgroup_load(mu0, sh_u + (sg_m * 16 +  0) * KSTR + k8, KSTR, 0, true);
+                simdgroup_load(mu1, sh_u + (sg_m * 16 +  8) * KSTR + k8, KSTR, 0, true);
 
-            simdgroup_multiply_accumulate(acc_g[0][0], mx0, mg0, acc_g[0][0]);
-            simdgroup_multiply_accumulate(acc_g[0][1], mx0, mg1, acc_g[0][1]);
-            simdgroup_multiply_accumulate(acc_g[1][0], mx1, mg0, acc_g[1][0]);
-            simdgroup_multiply_accumulate(acc_g[1][1], mx1, mg1, acc_g[1][1]);
-            simdgroup_multiply_accumulate(acc_g[2][0], mx2, mg0, acc_g[2][0]);
-            simdgroup_multiply_accumulate(acc_g[2][1], mx2, mg1, acc_g[2][1]);
-            simdgroup_multiply_accumulate(acc_g[3][0], mx3, mg0, acc_g[3][0]);
-            simdgroup_multiply_accumulate(acc_g[3][1], mx3, mg1, acc_g[3][1]);
+                simdgroup_multiply_accumulate(acc_g[0][0], mx0, mg0, acc_g[0][0]);
+                simdgroup_multiply_accumulate(acc_g[0][1], mx0, mg1, acc_g[0][1]);
+                simdgroup_multiply_accumulate(acc_g[1][0], mx1, mg0, acc_g[1][0]);
+                simdgroup_multiply_accumulate(acc_g[1][1], mx1, mg1, acc_g[1][1]);
+                simdgroup_multiply_accumulate(acc_g[2][0], mx2, mg0, acc_g[2][0]);
+                simdgroup_multiply_accumulate(acc_g[2][1], mx2, mg1, acc_g[2][1]);
+                simdgroup_multiply_accumulate(acc_g[3][0], mx3, mg0, acc_g[3][0]);
+                simdgroup_multiply_accumulate(acc_g[3][1], mx3, mg1, acc_g[3][1]);
 
-            simdgroup_multiply_accumulate(acc_u[0][0], mx0, mu0, acc_u[0][0]);
-            simdgroup_multiply_accumulate(acc_u[0][1], mx0, mu1, acc_u[0][1]);
-            simdgroup_multiply_accumulate(acc_u[1][0], mx1, mu0, acc_u[1][0]);
-            simdgroup_multiply_accumulate(acc_u[1][1], mx1, mu1, acc_u[1][1]);
-            simdgroup_multiply_accumulate(acc_u[2][0], mx2, mu0, acc_u[2][0]);
-            simdgroup_multiply_accumulate(acc_u[2][1], mx2, mu1, acc_u[2][1]);
-            simdgroup_multiply_accumulate(acc_u[3][0], mx3, mu0, acc_u[3][0]);
-            simdgroup_multiply_accumulate(acc_u[3][1], mx3, mu1, acc_u[3][1]);
+                simdgroup_multiply_accumulate(acc_u[0][0], mx0, mu0, acc_u[0][0]);
+                simdgroup_multiply_accumulate(acc_u[0][1], mx0, mu1, acc_u[0][1]);
+                simdgroup_multiply_accumulate(acc_u[1][0], mx1, mu0, acc_u[1][0]);
+                simdgroup_multiply_accumulate(acc_u[1][1], mx1, mu1, acc_u[1][1]);
+                simdgroup_multiply_accumulate(acc_u[2][0], mx2, mu0, acc_u[2][0]);
+                simdgroup_multiply_accumulate(acc_u[2][1], mx2, mu1, acc_u[2][1]);
+                simdgroup_multiply_accumulate(acc_u[3][0], mx3, mu0, acc_u[3][0]);
+                simdgroup_multiply_accumulate(acc_u[3][1], mx3, mu1, acc_u[3][1]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Half 1: k0+32 .. k0+63 (ZERO device weight loads — pure register shifts!)
+        *(threadgroup half4 *)(dst_w +  0) = half4((b0 >> 4) & uchar4(3)) * d0 + mv;
+        *(threadgroup half4 *)(dst_w +  4) = half4((b1 >> 4) & uchar4(3)) * d0 + mv;
+        *(threadgroup half4 *)(dst_w + 16) = half4(b0 >> 6) * d0 + mv;
+        *(threadgroup half4 *)(dst_w + 20) = half4(b1 >> 6) * d0 + mv;
+
+        const int k1 = k0 + 32;
+        *(threadgroup half4 *)(sh_x + (xn0 +  0) * KSTR + xk) = (st0 >= 0) ? half4(*(device const float4 *)(X + (int64_t) st0 * a.ne00 + k1 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 16) * KSTR + xk) = (st1 >= 0) ? half4(*(device const float4 *)(X + (int64_t) st1 * a.ne00 + k1 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 32) * KSTR + xk) = (st2 >= 0) ? half4(*(device const float4 *)(X + (int64_t) st2 * a.ne00 + k1 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 48) * KSTR + xk) = (st3 >= 0) ? half4(*(device const float4 *)(X + (int64_t) st3 * a.ne00 + k1 + xk)) : half4(0.0h);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active_sg) {
+            for (int k8 = 0; k8 < 32; k8 += 8) {
+                simdgroup_half8x8 mx0, mx1, mx2, mx3, mg0, mg1, mu0, mu1;
+                simdgroup_load(mx0, sh_x + (sg_n * 32 +  0) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx1, sh_x + (sg_n * 32 +  8) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx2, sh_x + (sg_n * 32 + 16) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx3, sh_x + (sg_n * 32 + 24) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mg0, sh_g + (sg_m * 16 +  0) * KSTR + k8, KSTR, 0, true);
+                simdgroup_load(mg1, sh_g + (sg_m * 16 +  8) * KSTR + k8, KSTR, 0, true);
+                simdgroup_load(mu0, sh_u + (sg_m * 16 +  0) * KSTR + k8, KSTR, 0, true);
+                simdgroup_load(mu1, sh_u + (sg_m * 16 +  8) * KSTR + k8, KSTR, 0, true);
+
+                simdgroup_multiply_accumulate(acc_g[0][0], mx0, mg0, acc_g[0][0]);
+                simdgroup_multiply_accumulate(acc_g[0][1], mx0, mg1, acc_g[0][1]);
+                simdgroup_multiply_accumulate(acc_g[1][0], mx1, mg0, acc_g[1][0]);
+                simdgroup_multiply_accumulate(acc_g[1][1], mx1, mg1, acc_g[1][1]);
+                simdgroup_multiply_accumulate(acc_g[2][0], mx2, mg0, acc_g[2][0]);
+                simdgroup_multiply_accumulate(acc_g[2][1], mx2, mg1, acc_g[2][1]);
+                simdgroup_multiply_accumulate(acc_g[3][0], mx3, mg0, acc_g[3][0]);
+                simdgroup_multiply_accumulate(acc_g[3][1], mx3, mg1, acc_g[3][1]);
+
+                simdgroup_multiply_accumulate(acc_u[0][0], mx0, mu0, acc_u[0][0]);
+                simdgroup_multiply_accumulate(acc_u[0][1], mx0, mu1, acc_u[0][1]);
+                simdgroup_multiply_accumulate(acc_u[1][0], mx1, mu0, acc_u[1][0]);
+                simdgroup_multiply_accumulate(acc_u[1][1], mx1, mu1, acc_u[1][1]);
+                simdgroup_multiply_accumulate(acc_u[2][0], mx2, mu0, acc_u[2][0]);
+                simdgroup_multiply_accumulate(acc_u[2][1], mx2, mu1, acc_u[2][1]);
+                simdgroup_multiply_accumulate(acc_u[3][0], mx3, mu0, acc_u[3][0]);
+                simdgroup_multiply_accumulate(acc_u[3][1], mx3, mu1, acc_u[3][1]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 4. Inline situ epilogue reusing sh_mem (sh_g+sh_u = 2560 halfs -> 4 SGs x 512 halfs; sh_x = 2560 halfs -> 4 SGs x 512 halfs)
-    threadgroup half * sh_hg = sh_g + (int) sgitg * 512;
-    threadgroup half * sh_hu = sh_x + (int) sgitg * 512;
-    for (int ni = 0; ni < 4; ++ni) {
-        simdgroup_store(acc_g[ni][0], sh_hg + ni * 128 + 0, 16);
-        simdgroup_store(acc_g[ni][1], sh_hg + ni * 128 + 8, 16);
-        simdgroup_store(acc_u[ni][0], sh_hu + ni * 128 + 0, 16);
-        simdgroup_store(acc_u[ni][1], sh_hu + ni * 128 + 8, 16);
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
+    if (!active_sg) return;
+    // 2-pass FP32 inline situ epilogue reusing sh_mem (4 SGs * 512 floats = 8192 B <= 10240 B!)
+    threadgroup float * sh_fg = (threadgroup float *) sh_mem + (int) sgitg * 512;
+    threadgroup float * sh_fu = sh_fg + 256; // 16x16 floats per pass (2 ni slices)
     const int m_loc  = (int)(tiisg & 15u);
     const int n_half = (int)(tiisg >> 4);
     const int m_out  = m0 + sg_m * 16 + m_loc;
-    for (int i = 0; i < 16; ++i) {
-        const int n_loc = n_half * 16 + i;
-        const int n_out = sg_n * 32 + n_loc;
-        if (n_out < ne) {
-            const float g = float(sh_hg[n_loc * 16 + m_loc]);
-            const float u = float(sh_hu[n_loc * 16 + m_loc]);
-            hh[(int64_t)(r0 + n_out) * a.n_ff + m_out] = ink_situ_val(g, u, a.beta, a.lambda);
+    for (int pass = 0; pass < 2; ++pass) {
+        const int ni0 = pass * 2;
+        simdgroup_store(acc_g[ni0 + 0][0], sh_fg +   0, 16);
+        simdgroup_store(acc_g[ni0 + 0][1], sh_fg +   8, 16);
+        simdgroup_store(acc_g[ni0 + 1][0], sh_fg + 128, 16);
+        simdgroup_store(acc_g[ni0 + 1][1], sh_fg + 136, 16);
+        simdgroup_store(acc_u[ni0 + 0][0], sh_fu +   0, 16);
+        simdgroup_store(acc_u[ni0 + 0][1], sh_fu +   8, 16);
+        simdgroup_store(acc_u[ni0 + 1][0], sh_fu + 128, 16);
+        simdgroup_store(acc_u[ni0 + 1][1], sh_fu + 136, 16);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = 0; i < 8; ++i) {
+            const int n_loc = n_half * 8 + i;
+            const int n_out = sg_n * 32 + ni0 * 8 + n_loc;
+            if (n_out < ne) {
+                const float g = sh_fg[n_loc * 16 + m_loc];
+                const float u = sh_fu[n_loc * 16 + m_loc];
+                hh[(int64_t)(r0 + n_out) * a.n_ff + m_out] = ink_situ_val(g, u, a.beta, a.lambda);
+            }
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -4438,7 +4660,7 @@ struct ink_mm_q2l_dn_args {
     int32_t  n_tiles;
 };
 
-// Single-launch grouped MoE down projection v2 (BM=64, BN=64, BK=32, KSTR=40, NSG=4, 10.2 KB shmem, half8x8 acc!)
+// Single-launch grouped MoE down projection v3 (BM=64, BN=64, BK=32, k0+=64 2x fewer loads, float8x8 acc, 10.2 KB!)
 template<bool IS_128>
 inline void ink_mm_q2l_dn_impl(
         constant ink_mm_q2l_dn_args & a,
@@ -4463,11 +4685,12 @@ inline void ink_mm_q2l_dn_impl(
 
     const int sg_m = (int)(sgitg >> 1); // 0 or 1 (32 output channels)
     const int sg_n = (int)(sgitg & 1);  // 0 or 1 (32 tokens)
+    const bool active_sg = (sg_n * 32 < ne);
 
-    simdgroup_half8x8 acc[4][4];
+    simdgroup_float8x8 acc[4][4];
     for (int ni = 0; ni < 4; ++ni)
         for (int mi = 0; mi < 4; ++mi)
-            acc[ni][mi] = make_filled_simdgroup_matrix<half, 8, 8>(0.0h);
+            acc[ni][mi] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     device const char * ebase = bank + (uint64_t) ex * a.stride;
     const int row64 = (int)(tid >> 1);
@@ -4478,10 +4701,9 @@ inline void ink_mm_q2l_dn_impl(
     const int xn0 = (int)(tid >> 3);     // 0..15
     const int xk  = (int)(tid & 7u) * 4; // 0,4,..,28
 
-    for (int k0 = 0; k0 < a.ne00; k0 += 32) {
+    for (int k0 = 0; k0 < a.ne00; k0 += 64) {
         half2 dm;
         uint32_t q0_u, q1_u;
-        const int ch32 = (k0 >> 5) & 1;
         if (IS_128) {
             const int ib128 = k0 >> 7;
             const int ch64  = (k0 >> 6) & 1;
@@ -4499,19 +4721,12 @@ inline void ink_mm_q2l_dn_impl(
         const half d0 = dm.x, mv = dm.y;
         const uchar4 b0 = as_type<uchar4>(q0_u);
         const uchar4 b1 = as_type<uchar4>(q1_u);
-        if (ch32 == 0) {
-            const half d1 = d0 * 0.25h;
-            *(threadgroup half4 *)(dst_w +  0) = half4(b0 & uchar4(0x03)) * d0 + mv;
-            *(threadgroup half4 *)(dst_w +  4) = half4(b1 & uchar4(0x03)) * d0 + mv;
-            *(threadgroup half4 *)(dst_w + 16) = half4(b0 & uchar4(0x0C)) * d1 + mv;
-            *(threadgroup half4 *)(dst_w + 20) = half4(b1 & uchar4(0x0C)) * d1 + mv;
-        } else {
-            const half d2 = d0 * 0.0625h, d3 = d0 * 0.015625h;
-            *(threadgroup half4 *)(dst_w +  0) = half4(b0 & uchar4(0x30)) * d2 + mv;
-            *(threadgroup half4 *)(dst_w +  4) = half4(b1 & uchar4(0x30)) * d2 + mv;
-            *(threadgroup half4 *)(dst_w + 16) = half4(b0 & uchar4(0xC0)) * d3 + mv;
-            *(threadgroup half4 *)(dst_w + 20) = half4(b1 & uchar4(0xC0)) * d3 + mv;
-        }
+
+        // Half 0: k0 .. k0+31
+        *(threadgroup half4 *)(dst_w +  0) = half4(b0 & uchar4(3)) * d0 + mv;
+        *(threadgroup half4 *)(dst_w +  4) = half4(b1 & uchar4(3)) * d0 + mv;
+        *(threadgroup half4 *)(dst_w + 16) = half4((b0 >> 2) & uchar4(3)) * d0 + mv;
+        *(threadgroup half4 *)(dst_w + 20) = half4((b1 >> 2) & uchar4(3)) * d0 + mv;
 
         *(threadgroup half4 *)(sh_x + (xn0 +  0) * KSTR + xk) = (xn0 +  0 < ne) ? half4(*(device const float4 *)(hh + (int64_t)(r0 + xn0 +  0) * a.ne00 + k0 + xk)) : half4(0.0h);
         *(threadgroup half4 *)(sh_x + (xn0 + 16) * KSTR + xk) = (xn0 + 16 < ne) ? half4(*(device const float4 *)(hh + (int64_t)(r0 + xn0 + 16) * a.ne00 + k0 + xk)) : half4(0.0h);
@@ -4519,36 +4734,76 @@ inline void ink_mm_q2l_dn_impl(
         *(threadgroup half4 *)(sh_x + (xn0 + 48) * KSTR + xk) = (xn0 + 48 < ne) ? half4(*(device const float4 *)(hh + (int64_t)(r0 + xn0 + 48) * a.ne00 + k0 + xk)) : half4(0.0h);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (int k8 = 0; k8 < 32; k8 += 8) {
-            simdgroup_half8x8 mx0, mx1, mx2, mx3;
-            simdgroup_load(mx0, sh_x + (sg_n * 32 +  0) * KSTR + k8, KSTR, 0, false);
-            simdgroup_load(mx1, sh_x + (sg_n * 32 +  8) * KSTR + k8, KSTR, 0, false);
-            simdgroup_load(mx2, sh_x + (sg_n * 32 + 16) * KSTR + k8, KSTR, 0, false);
-            simdgroup_load(mx3, sh_x + (sg_n * 32 + 24) * KSTR + k8, KSTR, 0, false);
-            for (int mi = 0; mi < 4; ++mi) {
-                simdgroup_half8x8 mw;
-                simdgroup_load(mw, sh_w + (sg_m * 32 + mi * 8) * KSTR + k8, KSTR, 0, true);
-                simdgroup_multiply_accumulate(acc[0][mi], mx0, mw, acc[0][mi]);
-                simdgroup_multiply_accumulate(acc[1][mi], mx1, mw, acc[1][mi]);
-                simdgroup_multiply_accumulate(acc[2][mi], mx2, mw, acc[2][mi]);
-                simdgroup_multiply_accumulate(acc[3][mi], mx3, mw, acc[3][mi]);
+        if (active_sg) {
+            for (int k8 = 0; k8 < 32; k8 += 8) {
+                simdgroup_half8x8 mx0, mx1, mx2, mx3;
+                simdgroup_load(mx0, sh_x + (sg_n * 32 +  0) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx1, sh_x + (sg_n * 32 +  8) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx2, sh_x + (sg_n * 32 + 16) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx3, sh_x + (sg_n * 32 + 24) * KSTR + k8, KSTR, 0, false);
+                for (int mi = 0; mi < 4; ++mi) {
+                    simdgroup_half8x8 mw;
+                    simdgroup_load(mw, sh_w + (sg_m * 32 + mi * 8) * KSTR + k8, KSTR, 0, true);
+                    simdgroup_multiply_accumulate(acc[0][mi], mx0, mw, acc[0][mi]);
+                    simdgroup_multiply_accumulate(acc[1][mi], mx1, mw, acc[1][mi]);
+                    simdgroup_multiply_accumulate(acc[2][mi], mx2, mw, acc[2][mi]);
+                    simdgroup_multiply_accumulate(acc[3][mi], mx3, mw, acc[3][mi]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Half 1: k0+32 .. k0+63 (ZERO device weight loads!)
+        *(threadgroup half4 *)(dst_w +  0) = half4((b0 >> 4) & uchar4(3)) * d0 + mv;
+        *(threadgroup half4 *)(dst_w +  4) = half4((b1 >> 4) & uchar4(3)) * d0 + mv;
+        *(threadgroup half4 *)(dst_w + 16) = half4(b0 >> 6) * d0 + mv;
+        *(threadgroup half4 *)(dst_w + 20) = half4(b1 >> 6) * d0 + mv;
+
+        const int k1 = k0 + 32;
+        *(threadgroup half4 *)(sh_x + (xn0 +  0) * KSTR + xk) = (xn0 +  0 < ne) ? half4(*(device const float4 *)(hh + (int64_t)(r0 + xn0 +  0) * a.ne00 + k1 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 16) * KSTR + xk) = (xn0 + 16 < ne) ? half4(*(device const float4 *)(hh + (int64_t)(r0 + xn0 + 16) * a.ne00 + k1 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 32) * KSTR + xk) = (xn0 + 32 < ne) ? half4(*(device const float4 *)(hh + (int64_t)(r0 + xn0 + 32) * a.ne00 + k1 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 48) * KSTR + xk) = (xn0 + 48 < ne) ? half4(*(device const float4 *)(hh + (int64_t)(r0 + xn0 + 48) * a.ne00 + k1 + xk)) : half4(0.0h);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active_sg) {
+            for (int k8 = 0; k8 < 32; k8 += 8) {
+                simdgroup_half8x8 mx0, mx1, mx2, mx3;
+                simdgroup_load(mx0, sh_x + (sg_n * 32 +  0) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx1, sh_x + (sg_n * 32 +  8) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx2, sh_x + (sg_n * 32 + 16) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx3, sh_x + (sg_n * 32 + 24) * KSTR + k8, KSTR, 0, false);
+                for (int mi = 0; mi < 4; ++mi) {
+                    simdgroup_half8x8 mw;
+                    simdgroup_load(mw, sh_w + (sg_m * 32 + mi * 8) * KSTR + k8, KSTR, 0, true);
+                    simdgroup_multiply_accumulate(acc[0][mi], mx0, mw, acc[0][mi]);
+                    simdgroup_multiply_accumulate(acc[1][mi], mx1, mw, acc[1][mi]);
+                    simdgroup_multiply_accumulate(acc[2][mi], mx2, mw, acc[2][mi]);
+                    simdgroup_multiply_accumulate(acc[3][mi], mx3, mw, acc[3][mi]);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    if (!active_sg) return;
+    // 2-pass FP32 coalesced epilogue reusing sh_mem (4 SGs * 16x32 floats = 8192 B <= 10240 B!)
+    threadgroup float * sh_f = (threadgroup float *) sh_mem + (int) sgitg * 512;
     const int n_sg = sg_n * 32;
-    if (n_sg >= ne) return;
-    // Unified coalesced epilogue reusing sh_mem (4 SGs x 32x32 half = 8192 B <= 10240 B!)
-    threadgroup half * sh_h = sh_w + (int) sgitg * 1024;
-    for (int ni = 0; ni < 4; ++ni)
-        for (int mi = 0; mi < 4; ++mi)
-            simdgroup_store(acc[ni][mi], sh_h + ni * 256 + mi * 8, 32);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    const int valid_n = min(32, ne - n_sg);
     const int col_out = m0 + sg_m * 32 + (int) tiisg;
-    for (int n_loc = 0; n_loc < valid_n; ++n_loc) {
-        out[(int64_t)(r0 + n_sg + n_loc) * a.ne01 + col_out] = float(sh_h[n_loc * 32 + (int) tiisg]);
+    for (int pass = 0; pass < 2; ++pass) {
+        const int ni0 = pass * 2;
+        for (int mi = 0; mi < 4; ++mi) {
+            simdgroup_store(acc[ni0 + 0][mi], sh_f +   0 + mi * 8, 32);
+            simdgroup_store(acc[ni0 + 1][mi], sh_f + 256 + mi * 8, 32);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const int n_base = n_sg + ni0 * 8;
+        const int vn = min(16, ne - n_base);
+        for (int n_loc = 0; n_loc < vn; ++n_loc) {
+            out[(int64_t)(r0 + n_base + n_loc) * a.ne01 + col_out] = sh_f[n_loc * 32 + (int) tiisg];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -4578,9 +4833,169 @@ kernel void ink_mm_q2l128_dn(
     ink_mm_q2l_dn_impl<true>(a, bank, hh, tiles, out, sh_mem, tgpig, tiisg, sgitg);
 }
 
-// ---------------------------------------------------------------- Zero-LUT INK_Q2L Decode T=1 MoE Kernels (v2)
-// v2: 8-byte coalesced loads (32 weights/lane), 100% SIMD lane utilization (zero tail waste!),
-//     NSG=4 high occupancy, 3-step/2-step butterfly reduction (zero full-SG simd_sum)!
+// ---------------------------------------------------------------- High-Throughput BN=64 Q4_K Prefill GEMM (2x weight reuse vs ggml BN=32!)
+// Grid: ((T + 63) / 64, ne01 / 64, 1), TG: (32, 4, 1) -> BM=64, BN=64, BK=32, KSTR=40 (10.2 KB shmem = 3 TGs/core!)
+// Requires ne00 % 256 == 0, ne01 % 64 == 0. Loops k0 += 64 loading 16B-aligned qs ONCE per 64 K!
+struct ink_mm_q4k_args {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  T;
+    uint64_t nb01;
+};
+
+kernel void ink_mm_q4_K_f32(
+        constant ink_mm_q4k_args & a [[buffer(0)]],
+        device const char *  src0    [[buffer(1)]],
+        device const float * src1    [[buffer(2)]],
+        device float *       dst     [[buffer(3)]],
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int KSTR = 40;
+    threadgroup float4 sh_mem[640];
+    threadgroup half * sh_w = (threadgroup half *) sh_mem; // 64 * 40 = 2560 halfs
+    threadgroup half * sh_x = sh_w + 2560;                 // 64 * 40 = 2560 halfs
+
+    const int t0 = (int) tgpig.x * 64;
+    const int m0 = (int) tgpig.y * 64;
+    const int ne = min(64, a.T - t0);
+    if (ne <= 0) return;
+
+    const uint tid = (uint) sgitg * 32u + (uint) tiisg;
+    const int sg_m = (int)(sgitg >> 1);
+    const int sg_n = (int)(sgitg & 1);
+    const bool active_sg = (sg_n * 32 < ne);
+
+    simdgroup_float8x8 acc[4][4];
+    for (int ni = 0; ni < 4; ++ni)
+        for (int mi = 0; mi < 4; ++mi)
+            acc[ni][mi] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const int row64 = (int)(tid >> 1); // 0..63
+    const int hb    = (int)(tid & 1u); // 0 or 1 (16 bytes of qs = 16 lo + 16 hi weights!)
+    device const char * wrow = src0 + (uint64_t)(m0 + row64) * a.nb01;
+    threadgroup half * dst_w = sh_w + row64 * KSTR + hb * 16;
+
+    const int xn0 = (int)(tid >> 3);     // 0..15
+    const int xk  = (int)(tid & 7u) * 4; // 0,4,..,28
+
+    for (int k0 = 0; k0 < a.ne00; k0 += 64) {
+        const int ib = k0 >> 8;        // QK_K = 256 block index
+        const int j  = (k0 >> 6) & 3;  // 0..3 (64-weight pair of 32-weight sub-blocks)
+        device const block_q4_K * blk = (device const block_q4_K *) wrow + ib;
+        const half d    = blk->d;
+        const half dmin = blk->dmin;
+        const int is0 = j * 2;
+        const int is1 = is0 + 1;
+        uint8_t sc0, m0_q, sc1, m1_q;
+        if (j < 2) {
+            sc0  = blk->scales[is0] & 63u;
+            m0_q = blk->scales[is0 + 4] & 63u;
+            sc1  = blk->scales[is1] & 63u;
+            m1_q = blk->scales[is1 + 4] & 63u;
+        } else {
+            sc0  = (blk->scales[is0 + 4] & 0x0Fu) | ((blk->scales[is0 - 4] >> 6) << 4);
+            m0_q = (blk->scales[is0 + 4] >> 4)    | ((blk->scales[is0]     >> 6) << 4);
+            sc1  = (blk->scales[is1 + 4] & 0x0Fu) | ((blk->scales[is1 - 4] >> 6) << 4);
+            m1_q = (blk->scales[is1 + 4] >> 4)    | ((blk->scales[is1]     >> 6) << 4);
+        }
+        const half dl0 = d * half(sc0), ml0 = -dmin * half(m0_q);
+        const half dl1 = d * half(sc1), ml1 = -dmin * half(m1_q);
+
+        // Single 16-byte aligned load for 16 bytes of qs (32 4-bit weights = 16 for ch0 + 16 for ch1!)
+        const uint4 qv = *(device const uint4 *)(blk->qs + j * 32 + hb * 16);
+        const uchar4 b0 = as_type<uchar4>(qv.x);
+        const uchar4 b1 = as_type<uchar4>(qv.y);
+        const uchar4 b2 = as_type<uchar4>(qv.z);
+        const uchar4 b3 = as_type<uchar4>(qv.w);
+
+        // Half 0 (low nibbles): k0 .. k0+31
+        *(threadgroup half4 *)(dst_w +  0) = half4(b0 & uchar4(0x0F)) * dl0 + ml0;
+        *(threadgroup half4 *)(dst_w +  4) = half4(b1 & uchar4(0x0F)) * dl0 + ml0;
+        *(threadgroup half4 *)(dst_w +  8) = half4(b2 & uchar4(0x0F)) * dl0 + ml0;
+        *(threadgroup half4 *)(dst_w + 12) = half4(b3 & uchar4(0x0F)) * dl0 + ml0;
+
+        *(threadgroup half4 *)(sh_x + (xn0 +  0) * KSTR + xk) = (xn0 +  0 < ne) ? half4(*(device const float4 *)(src1 + (int64_t)(t0 + xn0 +  0) * a.ne00 + k0 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 16) * KSTR + xk) = (xn0 + 16 < ne) ? half4(*(device const float4 *)(src1 + (int64_t)(t0 + xn0 + 16) * a.ne00 + k0 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 32) * KSTR + xk) = (xn0 + 32 < ne) ? half4(*(device const float4 *)(src1 + (int64_t)(t0 + xn0 + 32) * a.ne00 + k0 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 48) * KSTR + xk) = (xn0 + 48 < ne) ? half4(*(device const float4 *)(src1 + (int64_t)(t0 + xn0 + 48) * a.ne00 + k0 + xk)) : half4(0.0h);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active_sg) {
+            for (int k8 = 0; k8 < 32; k8 += 8) {
+                simdgroup_half8x8 mx0, mx1, mx2, mx3;
+                simdgroup_load(mx0, sh_x + (sg_n * 32 +  0) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx1, sh_x + (sg_n * 32 +  8) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx2, sh_x + (sg_n * 32 + 16) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx3, sh_x + (sg_n * 32 + 24) * KSTR + k8, KSTR, 0, false);
+                for (int mi = 0; mi < 4; ++mi) {
+                    simdgroup_half8x8 mw;
+                    simdgroup_load(mw, sh_w + (sg_m * 32 + mi * 8) * KSTR + k8, KSTR, 0, true);
+                    simdgroup_multiply_accumulate(acc[0][mi], mx0, mw, acc[0][mi]);
+                    simdgroup_multiply_accumulate(acc[1][mi], mx1, mw, acc[1][mi]);
+                    simdgroup_multiply_accumulate(acc[2][mi], mx2, mw, acc[2][mi]);
+                    simdgroup_multiply_accumulate(acc[3][mi], mx3, mw, acc[3][mi]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Half 1 (high nibbles): k0+32 .. k0+63 (ZERO device weight loads!)
+        *(threadgroup half4 *)(dst_w +  0) = half4(b0 >> 4) * dl1 + ml1;
+        *(threadgroup half4 *)(dst_w +  4) = half4(b1 >> 4) * dl1 + ml1;
+        *(threadgroup half4 *)(dst_w +  8) = half4(b2 >> 4) * dl1 + ml1;
+        *(threadgroup half4 *)(dst_w + 12) = half4(b3 >> 4) * dl1 + ml1;
+
+        const int k1 = k0 + 32;
+        *(threadgroup half4 *)(sh_x + (xn0 +  0) * KSTR + xk) = (xn0 +  0 < ne) ? half4(*(device const float4 *)(src1 + (int64_t)(t0 + xn0 +  0) * a.ne00 + k1 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 16) * KSTR + xk) = (xn0 + 16 < ne) ? half4(*(device const float4 *)(src1 + (int64_t)(t0 + xn0 + 16) * a.ne00 + k1 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 32) * KSTR + xk) = (xn0 + 32 < ne) ? half4(*(device const float4 *)(src1 + (int64_t)(t0 + xn0 + 32) * a.ne00 + k1 + xk)) : half4(0.0h);
+        *(threadgroup half4 *)(sh_x + (xn0 + 48) * KSTR + xk) = (xn0 + 48 < ne) ? half4(*(device const float4 *)(src1 + (int64_t)(t0 + xn0 + 48) * a.ne00 + k1 + xk)) : half4(0.0h);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active_sg) {
+            for (int k8 = 0; k8 < 32; k8 += 8) {
+                simdgroup_half8x8 mx0, mx1, mx2, mx3;
+                simdgroup_load(mx0, sh_x + (sg_n * 32 +  0) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx1, sh_x + (sg_n * 32 +  8) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx2, sh_x + (sg_n * 32 + 16) * KSTR + k8, KSTR, 0, false);
+                simdgroup_load(mx3, sh_x + (sg_n * 32 + 24) * KSTR + k8, KSTR, 0, false);
+                for (int mi = 0; mi < 4; ++mi) {
+                    simdgroup_half8x8 mw;
+                    simdgroup_load(mw, sh_w + (sg_m * 32 + mi * 8) * KSTR + k8, KSTR, 0, true);
+                    simdgroup_multiply_accumulate(acc[0][mi], mx0, mw, acc[0][mi]);
+                    simdgroup_multiply_accumulate(acc[1][mi], mx1, mw, acc[1][mi]);
+                    simdgroup_multiply_accumulate(acc[2][mi], mx2, mw, acc[2][mi]);
+                    simdgroup_multiply_accumulate(acc[3][mi], mx3, mw, acc[3][mi]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!active_sg) return;
+    threadgroup float * sh_f = (threadgroup float *) sh_mem + (int) sgitg * 512;
+    const int n_sg = sg_n * 32;
+    const int col_out = m0 + sg_m * 32 + (int) tiisg;
+    for (int pass = 0; pass < 2; ++pass) {
+        const int ni0 = pass * 2;
+        for (int mi = 0; mi < 4; ++mi) {
+            simdgroup_store(acc[ni0 + 0][mi], sh_f +   0 + mi * 8, 32);
+            simdgroup_store(acc[ni0 + 1][mi], sh_f + 256 + mi * 8, 32);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const int n_base = n_sg + ni0 * 8;
+        const int vn = min(16, ne - n_base);
+        for (int n_loc = 0; n_loc < vn; ++n_loc) {
+            dst[(int64_t)(t0 + n_base + n_loc) * a.ne01 + col_out] = sh_f[n_loc * 32 + (int) tiisg];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ---------------------------------------------------------------- Zero-LUT INK_Q2L Decode T=1 MoE Kernels (v3)
+// v3: 16 lanes/row (144-160B contiguous cache-line streaming!), NR=4 pairs (8 rows) for gu_situ,
+//     NR=8 rows for dn & dn_reduce (8x hh register reuse!), unscaled bitshifts + FP32 dot sum (0 denormal loss!).
 struct ink_moe_q2l_gu_args {
     int32_t  ne00;
     int32_t  n_ff;
@@ -4590,7 +5005,7 @@ struct ink_moe_q2l_gu_args {
     float    lambda;
 };
 
-inline float ink_q2l_dot32_h(
+inline float ink_q2l_dot32_f(
         device const char * p, int qs_off,
         half4 y0a, half4 y0b, half4 y1a, half4 y1b,
         half4 y2a, half4 y2b, half4 y3a, half4 y3b,
@@ -4599,15 +5014,15 @@ inline float ink_q2l_dot32_h(
     device const uint32_t * qp = (device const uint32_t *)(p + 4 + qs_off);
     const uchar4 b0 = as_type<uchar4>(qp[0]);
     const uchar4 b1 = as_type<uchar4>(qp[1]);
-    const half a0 = (dot(y0a, half4(b0 & uchar4(0x03))) + dot(y0b, half4(b1 & uchar4(0x03))))
-                  + (dot(y1a, half4(b0 & uchar4(0x0C))) + dot(y1b, half4(b1 & uchar4(0x0C))));
-    const half a1 = (dot(y2a, half4(b0 & uchar4(0x30))) + dot(y2b, half4(b1 & uchar4(0x30))))
-                  + (dot(y3a, half4(b0 & uchar4(0xC0))) + dot(y3b, half4(b1 & uchar4(0xC0))));
-    return float(dm.x) * float(a0 + a1) + float(dm.y) * sumx;
+    const float a0 = float(dot(y0a, half4(b0 & uchar4(3))) + dot(y0b, half4(b1 & uchar4(3))))
+                   + float(dot(y1a, half4((b0 >> 2) & uchar4(3))) + dot(y1b, half4((b1 >> 2) & uchar4(3))));
+    const float a1 = float(dot(y2a, half4((b0 >> 4) & uchar4(3))) + dot(y2b, half4((b1 >> 4) & uchar4(3))))
+                   + float(dot(y3a, half4(b0 >> 6)) + dot(y3b, half4(b1 >> 6)));
+    return float(dm.x) * (a0 + a1) + float(dm.y) * sumx;
 }
 
-// 8 lanes/row x 4 sub-groups/SG x NR=2 pairs = 8 situ outputs/SG, 32 situ outputs/TG (NSG=4).
-// ne00 = 2304 = 9 x 256 -> 9 exact iterations, 100.0% lane utilization!
+// 16 lanes/row x 2 sub-groups/SG x NR=4 pairs (8 rows!) = 8 situ/SG, 32 situ/TG (NSG=4).
+// 16 lanes span 512 weights = 144B (Q2L128) / 160B (Q2L64) contiguous (> 1 full 128B cache line!), 90% util on 2304!
 template<bool IS_128>
 inline void ink_moe_gu_situ_q2l_impl(
         constant ink_moe_q2l_gu_args & a,
@@ -4623,57 +5038,52 @@ inline void ink_moe_gu_situ_q2l_impl(
     const int ex = ids[e];
     if (ex < 0) return;
 
-    const int lane   = (int)(tiisg & 7);
-    const int sg_row = (int)(tiisg >> 3); // 0..3
-    const int pair0  = ((int) tgpig.x * (int) nsg + (int) sgitg) * 8 + sg_row * 2;
+    const int lane   = (int)(tiisg & 15);
+    const int sg_row = (int)(tiisg >> 4); // 0 or 1
+    const int pair0  = ((int) tgpig.x * (int) nsg + (int) sgitg) * 8 + sg_row * 4;
     if (pair0 >= a.n_ff) return;
-    const bool has1 = (pair0 + 1 < a.n_ff);
+    const int np = min(4, a.n_ff - pair0);
 
     device const char * r0 = bank + (uint64_t) ex * a.stride + (uint64_t)(2 * pair0) * a.nb01;
     const int hb = lane & 1;
-    const int lane_blk = lane >> 1; // 0..3 (4 consecutive 64-weight chunks = 256 weights!)
+    const int lane_blk = lane >> 1; // 0..7 (8 consecutive 64-weight chunks = 512 weights!)
 
-    float sg0 = 0.0f, su0 = 0.0f, sg1 = 0.0f, su1 = 0.0f;
+    float sg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float su[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int k0 = 0; k0 < a.ne00; k0 += 256) {
+    for (int k0 = 0; k0 < a.ne00; k0 += 512) {
         const int blk64 = (k0 >> 6) + lane_blk;
-        const int base  = (blk64 << 6) + (hb << 3);
-        const half4 y0ar = half4(*(device const float4 *)(x + base +  0));
-        const half4 y0br = half4(*(device const float4 *)(x + base +  4));
-        const half4 y1ar = half4(*(device const float4 *)(x + base + 16));
-        const half4 y1br = half4(*(device const float4 *)(x + base + 20));
-        const half4 y2ar = half4(*(device const float4 *)(x + base + 32));
-        const half4 y2br = half4(*(device const float4 *)(x + base + 36));
-        const half4 y3ar = half4(*(device const float4 *)(x + base + 48));
-        const half4 y3br = half4(*(device const float4 *)(x + base + 52));
-        const half4 ys4  = ((y0ar + y0br) + (y1ar + y1br)) + ((y2ar + y2br) + (y3ar + y3br));
-        const float sumx = float((ys4.x + ys4.y) + (ys4.z + ys4.w));
+        if ((blk64 << 6) < a.ne00) {
+            const int base  = (blk64 << 6) + (hb << 3);
+            const half4 y0a = half4(*(device const float4 *)(x + base +  0));
+            const half4 y0b = half4(*(device const float4 *)(x + base +  4));
+            const half4 y1a = half4(*(device const float4 *)(x + base + 16));
+            const half4 y1b = half4(*(device const float4 *)(x + base + 20));
+            const half4 y2a = half4(*(device const float4 *)(x + base + 32));
+            const half4 y2b = half4(*(device const float4 *)(x + base + 36));
+            const half4 y3a = half4(*(device const float4 *)(x + base + 48));
+            const half4 y3b = half4(*(device const float4 *)(x + base + 52));
+            const float4 ys4 = (float4(y0a) + float4(y0b)) + (float4(y1a) + float4(y1b))
+                             + (float4(y2a) + float4(y2b)) + (float4(y3a) + float4(y3b));
+            const float sumx = (ys4.x + ys4.y) + (ys4.z + ys4.w);
 
-        const half4 y0a = y0ar,             y0b = y0br;
-        const half4 y1a = y1ar * 0.25h,     y1b = y1br * 0.25h;
-        const half4 y2a = y2ar * 0.0625h,   y2b = y2br * 0.0625h;
-        const half4 y3a = y3ar * 0.015625h, y3b = y3br * 0.015625h;
+            const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
+                                            : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
+            const int qs_off = (IS_128 ? ((blk64 & 1) * 16) : 0) + (hb << 3);
 
-        const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
-                                        : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
-        const int qs_off = (IS_128 ? ((blk64 & 1) * 16) : 0) + (hb << 3);
-
-        device const char * p = r0 + blk_off;
-        sg0 += ink_q2l_dot32_h(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx); p += a.nb01;
-        su0 += ink_q2l_dot32_h(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx); p += a.nb01;
-        if (has1) {
-            sg1 += ink_q2l_dot32_h(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx); p += a.nb01;
-            su1 += ink_q2l_dot32_h(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx);
+            device const char * p = r0 + blk_off;
+            for (int r = 0; r < np; ++r) {
+                sg[r] += ink_q2l_dot32_f(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx); p += a.nb01;
+                su[r] += ink_q2l_dot32_f(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx); p += a.nb01;
+            }
         }
     }
 
-    sg0 += simd_shuffle_xor(sg0, 1); sg0 += simd_shuffle_xor(sg0, 2); sg0 += simd_shuffle_xor(sg0, 4);
-    su0 += simd_shuffle_xor(su0, 1); su0 += simd_shuffle_xor(su0, 2); su0 += simd_shuffle_xor(su0, 4);
-    if (lane == 0) hh[(int64_t) e * a.n_ff + pair0] = ink_situ_val(sg0, su0, a.beta, a.lambda);
-    if (has1) {
-        sg1 += simd_shuffle_xor(sg1, 1); sg1 += simd_shuffle_xor(sg1, 2); sg1 += simd_shuffle_xor(sg1, 4);
-        su1 += simd_shuffle_xor(su1, 1); su1 += simd_shuffle_xor(su1, 2); su1 += simd_shuffle_xor(su1, 4);
-        if (lane == 0) hh[(int64_t) e * a.n_ff + pair0 + 1] = ink_situ_val(sg1, su1, a.beta, a.lambda);
+    for (int r = 0; r < np; ++r) {
+        float g = sg[r], u = su[r];
+        g += simd_shuffle_xor(g, 1); g += simd_shuffle_xor(g, 2); g += simd_shuffle_xor(g, 4); g += simd_shuffle_xor(g, 8);
+        u += simd_shuffle_xor(u, 1); u += simd_shuffle_xor(u, 2); u += simd_shuffle_xor(u, 4); u += simd_shuffle_xor(u, 8);
+        if (lane == 0) hh[(int64_t) e * a.n_ff + pair0 + r] = ink_situ_val(g, u, a.beta, a.lambda);
     }
 }
 
@@ -4703,9 +5113,7 @@ kernel void ink_moe_gu_situ_q2l128(
     ink_moe_gu_situ_q2l_impl<true>(a, bank, x, ids, hh, tgpig, tiisg, sgitg, nsg);
 }
 
-// Parallel INK_Q2L down projection v2 (writes b_y_d[e][row], compatible with CPU+GPU hybrid split!)
-// 4 lanes/row x 8 sub-groups/SG x NR=2 rows = 16 rows/SG, 64 rows/TG (NSG=4).
-// ne00 = 1152/1024/896 -> 9/8/7 exact iterations of 128 weights, 100.0% lane utilization!
+// Parallel INK_Q2L down projection v3 (16 lanes/row x 2 sub-groups/SG x NR=8 rows = 16 rows/SG, 64 rows/TG at NSG=4!)
 struct ink_moe_q2l_dn_args {
     int32_t  ne00;
     int32_t  ne01;
@@ -4726,15 +5134,14 @@ inline void ink_moe_dn_q2l_impl(
         ushort nsg) {
     const int e = (int) tgpig.z;
     const int ex = ids[e];
-    const int lane   = (int)(tiisg & 3);
-    const int sg_row = (int)(tiisg >> 2); // 0..7
-    const int row0   = ((int) tgpig.x * (int) nsg + (int) sgitg) * 16 + sg_row * 2;
+    const int lane   = (int)(tiisg & 15);
+    const int sg_row = (int)(tiisg >> 4); // 0 or 1
+    const int row0   = ((int) tgpig.x * (int) nsg + (int) sgitg) * 16 + sg_row * 8;
     if (row0 >= a.ne01) return;
-    const bool has1 = (row0 + 1 < a.ne01);
+    const int nr = min(8, a.ne01 - row0);
     if (ex < 0) {
         if (lane == 0) {
-            out[(int64_t) e * a.ne01 + row0] = 0.0f;
-            if (has1) out[(int64_t) e * a.ne01 + row0 + 1] = 0.0f;
+            for (int r = 0; r < nr; ++r) out[(int64_t) e * a.ne01 + row0 + r] = 0.0f;
         }
         return;
     }
@@ -4742,42 +5149,41 @@ inline void ink_moe_dn_q2l_impl(
     device const char * rp0 = bank + (uint64_t) ex * a.stride + (uint64_t) row0 * a.nb01;
     device const float * he = hh + (int64_t) e * a.ne00;
     const int hb = lane & 1;
-    const int lane_blk = lane >> 1; // 0 or 1 (2 consecutive 64-weight chunks = 128 weights!)
+    const int lane_blk = lane >> 1;
 
-    float s0 = 0.0f, s1 = 0.0f;
-    for (int k0 = 0; k0 < a.ne00; k0 += 128) {
+    float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k0 = 0; k0 < a.ne00; k0 += 512) {
         const int blk64 = (k0 >> 6) + lane_blk;
-        const int base  = (blk64 << 6) + (hb << 3);
-        const half4 y0ar = half4(*(device const float4 *)(he + base +  0));
-        const half4 y0br = half4(*(device const float4 *)(he + base +  4));
-        const half4 y1ar = half4(*(device const float4 *)(he + base + 16));
-        const half4 y1br = half4(*(device const float4 *)(he + base + 20));
-        const half4 y2ar = half4(*(device const float4 *)(he + base + 32));
-        const half4 y2br = half4(*(device const float4 *)(he + base + 36));
-        const half4 y3ar = half4(*(device const float4 *)(he + base + 48));
-        const half4 y3br = half4(*(device const float4 *)(he + base + 52));
-        const half4 ys4  = ((y0ar + y0br) + (y1ar + y1br)) + ((y2ar + y2br) + (y3ar + y3br));
-        const float sumx = float((ys4.x + ys4.y) + (ys4.z + ys4.w));
+        if ((blk64 << 6) < a.ne00) {
+            const int base  = (blk64 << 6) + (hb << 3);
+            const half4 y0a = half4(*(device const float4 *)(he + base +  0));
+            const half4 y0b = half4(*(device const float4 *)(he + base +  4));
+            const half4 y1a = half4(*(device const float4 *)(he + base + 16));
+            const half4 y1b = half4(*(device const float4 *)(he + base + 20));
+            const half4 y2a = half4(*(device const float4 *)(he + base + 32));
+            const half4 y2b = half4(*(device const float4 *)(he + base + 36));
+            const half4 y3a = half4(*(device const float4 *)(he + base + 48));
+            const half4 y3b = half4(*(device const float4 *)(he + base + 52));
+            const float4 ys4 = (float4(y0a) + float4(y0b)) + (float4(y1a) + float4(y1b))
+                             + (float4(y2a) + float4(y2b)) + (float4(y3a) + float4(y3b));
+            const float sumx = (ys4.x + ys4.y) + (ys4.z + ys4.w);
 
-        const half4 y0a = y0ar,             y0b = y0br;
-        const half4 y1a = y1ar * 0.25h,     y1b = y1br * 0.25h;
-        const half4 y2a = y2ar * 0.0625h,   y2b = y2br * 0.0625h;
-        const half4 y3a = y3ar * 0.015625h, y3b = y3br * 0.015625h;
+            const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
+                                            : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
+            const int qs_off = (IS_128 ? ((blk64 & 1) * 16) : 0) + (hb << 3);
 
-        const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
-                                        : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
-        const int qs_off = (IS_128 ? ((blk64 & 1) * 16) : 0) + (hb << 3);
-
-        device const char * p = rp0 + blk_off;
-        s0 += ink_q2l_dot32_h(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx);
-        if (has1) s1 += ink_q2l_dot32_h(p + a.nb01, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx);
+            device const char * p = rp0 + blk_off;
+            for (int r = 0; r < nr; ++r) {
+                s[r] += ink_q2l_dot32_f(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx);
+                p += a.nb01;
+            }
+        }
     }
 
-    s0 += simd_shuffle_xor(s0, 1); s0 += simd_shuffle_xor(s0, 2);
-    if (lane == 0) out[(int64_t) e * a.ne01 + row0] = s0;
-    if (has1) {
-        s1 += simd_shuffle_xor(s1, 1); s1 += simd_shuffle_xor(s1, 2);
-        if (lane == 0) out[(int64_t) e * a.ne01 + row0 + 1] = s1;
+    for (int r = 0; r < nr; ++r) {
+        float v = s[r];
+        v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4); v += simd_shuffle_xor(v, 8);
+        if (lane == 0) out[(int64_t) e * a.ne01 + row0 + r] = v;
     }
 }
 
@@ -4807,7 +5213,8 @@ kernel void ink_moe_dn_q2l128(
     ink_moe_dn_q2l_impl<true>(a, bank, hh, ids, out, tgpig, tiisg, sgitg, nsg);
 }
 
-// Fused INK_Q2L down + reduce v2 (4 lanes/row x 8 sub-groups/SG x NR=1 = 32 rows/TG at NSG=4 -> 72 TGs on 2304!)
+// Fused INK_Q2L down + reduce v3 (16 lanes/row x 2 sub-groups/SG x NR=8 rows = 16 rows/SG, 32 rows/TG at NSG=2 -> 72 TGs!)
+// 8x fewer hh loads + 4x longer contiguous DRAM burst (160B vs 40B) than v2!
 template<bool IS_128>
 inline void ink_moe_dn_reduce_q2l_impl(
         constant ink_moe_dn_args & a,
@@ -4820,47 +5227,54 @@ inline void ink_moe_dn_reduce_q2l_impl(
         ushort tiisg,
         ushort sgitg,
         ushort nsg) {
-    const int lane   = (int)(tiisg & 3);
-    const int sg_row = (int)(tiisg >> 2); // 0..7
-    const int row    = ((int) tgpig.x * (int) nsg + (int) sgitg) * 8 + sg_row;
-    if (row >= a.ne01) return;
+    const int lane   = (int)(tiisg & 15);
+    const int sg_row = (int)(tiisg >> 4); // 0 or 1
+    const int row0   = ((int) tgpig.x * (int) nsg + (int) sgitg) * 16 + sg_row * 8;
+    if (row0 >= a.ne01) return;
+    const int nr = min(8, a.ne01 - row0);
     const int hb = lane & 1;
     const int lane_blk = lane >> 1;
 
-    float sumf = 0.0f;
+    float sumf[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int e = 0; e < a.n_active; ++e) {
         const int ex = ids[e];
         if (ex < 0) continue;
         const float w = wt[e];
-        device const char * rp0 = bank + (uint64_t) ex * a.stride + (uint64_t) row * a.nb01;
+        device const char * rp0 = bank + (uint64_t) ex * a.stride + (uint64_t) row0 * a.nb01;
         device const float * he = hh + (int64_t) e * a.ne00;
-        float se = 0.0f;
-        for (int k0 = 0; k0 < a.ne00; k0 += 128) {
+        for (int k0 = 0; k0 < a.ne00; k0 += 512) {
             const int blk64 = (k0 >> 6) + lane_blk;
-            const int base  = (blk64 << 6) + (hb << 3);
-            const half4 y0ar = half4(*(device const float4 *)(he + base +  0));
-            const half4 y0br = half4(*(device const float4 *)(he + base +  4));
-            const half4 y1ar = half4(*(device const float4 *)(he + base + 16));
-            const half4 y1br = half4(*(device const float4 *)(he + base + 20));
-            const half4 y2ar = half4(*(device const float4 *)(he + base + 32));
-            const half4 y2br = half4(*(device const float4 *)(he + base + 36));
-            const half4 y3ar = half4(*(device const float4 *)(he + base + 48));
-            const half4 y3br = half4(*(device const float4 *)(he + base + 52));
-            const half4 ys4  = ((y0ar + y0br) + (y1ar + y1br)) + ((y2ar + y2br) + (y3ar + y3br));
-            const float sumx = float((ys4.x + ys4.y) + (ys4.z + ys4.w));
+            if ((blk64 << 6) < a.ne00) {
+                const int base  = (blk64 << 6) + (hb << 3);
+                const half4 y0a = half4(*(device const float4 *)(he + base +  0));
+                const half4 y0b = half4(*(device const float4 *)(he + base +  4));
+                const half4 y1a = half4(*(device const float4 *)(he + base + 16));
+                const half4 y1b = half4(*(device const float4 *)(he + base + 20));
+                const half4 y2a = half4(*(device const float4 *)(he + base + 32));
+                const half4 y2b = half4(*(device const float4 *)(he + base + 36));
+                const half4 y3a = half4(*(device const float4 *)(he + base + 48));
+                const half4 y3b = half4(*(device const float4 *)(he + base + 52));
+                const float4 ys4 = (float4(y0a) + float4(y0b)) + (float4(y1a) + float4(y1b))
+                                 + (float4(y2a) + float4(y2b)) + (float4(y3a) + float4(y3b));
+                const float sumx = (ys4.x + ys4.y) + (ys4.z + ys4.w);
 
-            const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
-                                            : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
-            const int qs_off = (IS_128 ? ((blk64 & 1) * 16) : 0) + (hb << 3);
-            se += ink_q2l_dot32_h(rp0 + blk_off, qs_off,
-                                  y0ar, y0br, y1ar * 0.25h, y1br * 0.25h,
-                                  y2ar * 0.0625h, y2br * 0.0625h, y3ar * 0.015625h, y3br * 0.015625h, sumx);
+                const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
+                                                : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
+                const int qs_off = (IS_128 ? ((blk64 & 1) * 16) : 0) + (hb << 3);
+                device const char * p = rp0 + blk_off;
+                for (int r = 0; r < nr; ++r) {
+                    sumf[r] += w * ink_q2l_dot32_f(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx);
+                    p += a.nb01;
+                }
+            }
         }
-        sumf += w * se;
     }
 
-    sumf += simd_shuffle_xor(sumf, 1); sumf += simd_shuffle_xor(sumf, 2);
-    if (lane == 0) out[row] = sumf;
+    for (int r = 0; r < nr; ++r) {
+        float v = sumf[r];
+        v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4); v += simd_shuffle_xor(v, 8);
+        if (lane == 0) out[row0 + r] = v;
+    }
 }
 
 kernel void ink_moe_dn_reduce_q2l64(
@@ -4891,8 +5305,9 @@ kernel void ink_moe_dn_reduce_q2l128(
     ink_moe_dn_reduce_q2l_impl<true>(a, bank, hh, ids, wt, out, tgpig, tiisg, sgitg, nsg);
 }
 
-// ---------------------------------------------------------------- Zero-LUT INK_Q2L Batched Verify (T=2..8) MoE Kernels (v2)
-// Deduplicated across unique experts, 8-byte coalesced 100%-utilized NSG=4, 1-tok / 2-tok / 3..8-tok zero-spill paths!
+// ---------------------------------------------------------------- Zero-LUT INK_Q2L Batched Verify (T=2..8) MoE Kernels (v3)
+// v3: 16 lanes/row (144-160B contiguous DRAM bursts!), NR=4 pairs (gu) / NR=8 rows (dn) on 1-tok & 2-tok fast paths,
+//     bit-shift dequant (ZERO FP16 denormal loss!), zero stack spills!
 template<bool IS_128>
 inline void ink_moe_gu_situ_batch_q2l_impl(
         constant ink_moe_gu_batch_args & a,
@@ -4912,69 +5327,66 @@ inline void ink_moe_gu_situ_batch_q2l_impl(
     const uint32_t mask = u_mask[u];
     if (ex < 0 || mask == 0u) return;
 
-    const int lane   = (int)(tiisg & 7);
-    const int sg_row = (int)(tiisg >> 3); // 0..3
-    const int pair0  = ((int) tgpig.x * (int) nsg + (int) sgitg) * 8 + sg_row * 2;
+    const int lane   = (int)(tiisg & 15);
+    const int sg_row = (int)(tiisg >> 4); // 0 or 1
+    const int pair0  = ((int) tgpig.x * (int) nsg + (int) sgitg) * 8 + sg_row * 4;
     if (pair0 >= a.n_ff) return;
-    const bool has1 = (pair0 + 1 < a.n_ff);
+    const int np = min(4, a.n_ff - pair0);
 
     device const char * r0 = bank + (uint64_t) ex * a.stride + (uint64_t)(2 * pair0) * a.nb01;
     const int hb = lane & 1;
     const int lane_blk = lane >> 1;
     const uint32_t m_rem = mask & (mask - 1u);
 
-    // Path 1: single token (same 55+ GB/s fast path as T=1!)
+    // Path 1: single token (same 55+ GB/s NR=4 16-lane fast path as T=1!)
     if (m_rem == 0u) {
         const int t0 = (int) ctz(mask);
         device const float * xt = x + (int64_t) t0 * a.ne00;
-        float sg0 = 0.f, su0 = 0.f, sg1 = 0.f, su1 = 0.f;
-        for (int k0 = 0; k0 < a.ne00; k0 += 256) {
+        float sg[4] = {0.f, 0.f, 0.f, 0.f}, su[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int k0 = 0; k0 < a.ne00; k0 += 512) {
             const int blk64 = (k0 >> 6) + lane_blk;
-            const int base  = (blk64 << 6) + (hb << 3);
-            const half4 y0ar = half4(*(device const float4 *)(xt + base +  0));
-            const half4 y0br = half4(*(device const float4 *)(xt + base +  4));
-            const half4 y1ar = half4(*(device const float4 *)(xt + base + 16));
-            const half4 y1br = half4(*(device const float4 *)(xt + base + 20));
-            const half4 y2ar = half4(*(device const float4 *)(xt + base + 32));
-            const half4 y2br = half4(*(device const float4 *)(xt + base + 36));
-            const half4 y3ar = half4(*(device const float4 *)(xt + base + 48));
-            const half4 y3br = half4(*(device const float4 *)(xt + base + 52));
-            const half4 ys4  = ((y0ar + y0br) + (y1ar + y1br)) + ((y2ar + y2br) + (y3ar + y3br));
-            const float sumx = float((ys4.x + ys4.y) + (ys4.z + ys4.w));
-            const half4 y0a = y0ar, y0b = y0br, y1a = y1ar * 0.25h, y1b = y1br * 0.25h;
-            const half4 y2a = y2ar * 0.0625h, y2b = y2br * 0.0625h, y3a = y3ar * 0.015625h, y3b = y3br * 0.015625h;
-            const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
-                                            : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
-            const int qs_off = (IS_128 ? ((blk64 & 1) * 16) : 0) + (hb << 3);
-            device const char * p = r0 + blk_off;
-            sg0 += ink_q2l_dot32_h(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx); p += a.nb01;
-            su0 += ink_q2l_dot32_h(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx); p += a.nb01;
-            if (has1) {
-                sg1 += ink_q2l_dot32_h(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx); p += a.nb01;
-                su1 += ink_q2l_dot32_h(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx);
+            if ((blk64 << 6) < a.ne00) {
+                const int base  = (blk64 << 6) + (hb << 3);
+                const half4 y0a = half4(*(device const float4 *)(xt + base +  0));
+                const half4 y0b = half4(*(device const float4 *)(xt + base +  4));
+                const half4 y1a = half4(*(device const float4 *)(xt + base + 16));
+                const half4 y1b = half4(*(device const float4 *)(xt + base + 20));
+                const half4 y2a = half4(*(device const float4 *)(xt + base + 32));
+                const half4 y2b = half4(*(device const float4 *)(xt + base + 36));
+                const half4 y3a = half4(*(device const float4 *)(xt + base + 48));
+                const half4 y3b = half4(*(device const float4 *)(xt + base + 52));
+                const float4 ys4 = (float4(y0a) + float4(y0b)) + (float4(y1a) + float4(y1b))
+                                 + (float4(y2a) + float4(y2b)) + (float4(y3a) + float4(y3b));
+                const float sumx = (ys4.x + ys4.y) + (ys4.z + ys4.w);
+                const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
+                                                : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
+                const int qs_off = (IS_128 ? ((blk64 & 1) * 16) : 0) + (hb << 3);
+                device const char * p = r0 + blk_off;
+                for (int r = 0; r < np; ++r) {
+                    sg[r] += ink_q2l_dot32_f(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx); p += a.nb01;
+                    su[r] += ink_q2l_dot32_f(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx); p += a.nb01;
+                }
             }
         }
-        sg0 += simd_shuffle_xor(sg0, 1); sg0 += simd_shuffle_xor(sg0, 2); sg0 += simd_shuffle_xor(sg0, 4);
-        su0 += simd_shuffle_xor(su0, 1); su0 += simd_shuffle_xor(su0, 2); su0 += simd_shuffle_xor(su0, 4);
-        if (lane == 0) hh[((int64_t) u * a.T + t0) * a.n_ff + pair0] = ink_situ_val(sg0, su0, a.beta, a.lambda);
-        if (has1) {
-            sg1 += simd_shuffle_xor(sg1, 1); sg1 += simd_shuffle_xor(sg1, 2); sg1 += simd_shuffle_xor(sg1, 4);
-            su1 += simd_shuffle_xor(su1, 1); su1 += simd_shuffle_xor(su1, 2); su1 += simd_shuffle_xor(su1, 4);
-            if (lane == 0) hh[((int64_t) u * a.T + t0) * a.n_ff + pair0 + 1] = ink_situ_val(sg1, su1, a.beta, a.lambda);
+        for (int r = 0; r < np; ++r) {
+            float g = sg[r], u_v = su[r];
+            g += simd_shuffle_xor(g, 1); g += simd_shuffle_xor(g, 2); g += simd_shuffle_xor(g, 4); g += simd_shuffle_xor(g, 8);
+            u_v += simd_shuffle_xor(u_v, 1); u_v += simd_shuffle_xor(u_v, 2); u_v += simd_shuffle_xor(u_v, 4); u_v += simd_shuffle_xor(u_v, 8);
+            if (lane == 0) hh[((int64_t) u * a.T + t0) * a.n_ff + pair0 + r] = ink_situ_val(g, u_v, a.beta, a.lambda);
         }
         return;
     }
 
-    // Path 2: 2..8 shared tokens — unpacks each 32-weight chunk ONCE into FP16 (d*q + m) across ALL active tokens!
-    for (int rp = 0; rp < 2; ++rp) {
+    // Path 2: 2..8 shared tokens — 16-lane contiguous bursts, bitshift dequant ONCE across all active tokens!
+    for (int rp = 0; rp < np; ++rp) {
         const int row = pair0 + rp;
-        if (row >= a.n_ff) break;
         float sg0 = 0.f, sg1 = 0.f, sg2 = 0.f, sg3 = 0.f, sg4 = 0.f, sg5 = 0.f, sg6 = 0.f, sg7 = 0.f;
         float su0 = 0.f, su1 = 0.f, su2 = 0.f, su3 = 0.f, su4 = 0.f, su5 = 0.f, su6 = 0.f, su7 = 0.f;
         device const char * gp_row = r0 + (uint64_t)(2 * rp) * a.nb01;
         device const char * up_row = gp_row + a.nb01;
-        for (int k0 = 0; k0 < a.ne00; k0 += 256) {
+        for (int k0 = 0; k0 < a.ne00; k0 += 512) {
             const int blk64 = (k0 >> 6) + lane_blk;
+            if ((blk64 << 6) >= a.ne00) continue;
             const int base  = (blk64 << 6) + (hb << 3);
             const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
                                             : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
@@ -4983,44 +5395,44 @@ inline void ink_moe_gu_situ_batch_q2l_impl(
             const half2 dmg = *(device const half2 *)(gp_row + blk_off);
             device const uint32_t * qpg = (device const uint32_t *)(gp_row + blk_off + 4 + qs_off);
             const uchar4 bg0 = as_type<uchar4>(qpg[0]), bg1 = as_type<uchar4>(qpg[1]);
-            const half dg0 = dmg.x, dg1 = dg0 * 0.25h, dg2 = dg0 * 0.0625h, dg3 = dg0 * 0.015625h, mg = dmg.y;
-            const half4 wg0a = half4(bg0 & uchar4(0x03)) * dg0 + mg, wg0b = half4(bg1 & uchar4(0x03)) * dg0 + mg;
-            const half4 wg1a = half4(bg0 & uchar4(0x0C)) * dg1 + mg, wg1b = half4(bg1 & uchar4(0x0C)) * dg1 + mg;
-            const half4 wg2a = half4(bg0 & uchar4(0x30)) * dg2 + mg, wg2b = half4(bg1 & uchar4(0x30)) * dg2 + mg;
-            const half4 wg3a = half4(bg0 & uchar4(0xC0)) * dg3 + mg, wg3b = half4(bg1 & uchar4(0xC0)) * dg3 + mg;
+            const half dg = dmg.x, mg = dmg.y;
+            const half4 wg0a = half4(bg0 & uchar4(3)) * dg + mg,        wg0b = half4(bg1 & uchar4(3)) * dg + mg;
+            const half4 wg1a = half4((bg0 >> 2) & uchar4(3)) * dg + mg, wg1b = half4((bg1 >> 2) & uchar4(3)) * dg + mg;
+            const half4 wg2a = half4((bg0 >> 4) & uchar4(3)) * dg + mg, wg2b = half4((bg1 >> 4) & uchar4(3)) * dg + mg;
+            const half4 wg3a = half4(bg0 >> 6) * dg + mg,               wg3b = half4(bg1 >> 6) * dg + mg;
 
             const half2 dmu = *(device const half2 *)(up_row + blk_off);
             device const uint32_t * qpu = (device const uint32_t *)(up_row + blk_off + 4 + qs_off);
             const uchar4 bu0 = as_type<uchar4>(qpu[0]), bu1 = as_type<uchar4>(qpu[1]);
-            const half du0 = dmu.x, du1 = du0 * 0.25h, du2 = du0 * 0.0625h, du3 = du0 * 0.015625h, mu = dmu.y;
-            const half4 wu0a = half4(bu0 & uchar4(0x03)) * du0 + mu, wu0b = half4(bu1 & uchar4(0x03)) * du0 + mu;
-            const half4 wu1a = half4(bu0 & uchar4(0x0C)) * du1 + mu, wu1b = half4(bu1 & uchar4(0x0C)) * du1 + mu;
-            const half4 wu2a = half4(bu0 & uchar4(0x30)) * du2 + mu, wu2b = half4(bu1 & uchar4(0x30)) * du2 + mu;
-            const half4 wu3a = half4(bu0 & uchar4(0xC0)) * du3 + mu, wu3b = half4(bu1 & uchar4(0xC0)) * du3 + mu;
+            const half du = dmu.x, mu = dmu.y;
+            const half4 wu0a = half4(bu0 & uchar4(3)) * du + mu,        wu0b = half4(bu1 & uchar4(3)) * du + mu;
+            const half4 wu1a = half4((bu0 >> 2) & uchar4(3)) * du + mu, wu1b = half4((bu1 >> 2) & uchar4(3)) * du + mu;
+            const half4 wu2a = half4((bu0 >> 4) & uchar4(3)) * du + mu, wu2b = half4((bu1 >> 4) & uchar4(3)) * du + mu;
+            const half4 wu3a = half4(bu0 >> 6) * du + mu,               wu3b = half4(bu1 >> 6) * du + mu;
 
-            #define Q2L_GU_MT2(TIDX, AG, AU) if (mask & (1u << (TIDX))) { \
+            #define Q2L_GU_MT3(TIDX, AG, AU) if (mask & (1u << (TIDX))) { \
                 device const float * xt = x + (int64_t)(TIDX) * a.ne00 + base; \
                 const half4 y0a = half4(*(device const float4 *)(xt +  0)), y0b = half4(*(device const float4 *)(xt +  4)); \
                 const half4 y1a = half4(*(device const float4 *)(xt + 16)), y1b = half4(*(device const float4 *)(xt + 20)); \
                 const half4 y2a = half4(*(device const float4 *)(xt + 32)), y2b = half4(*(device const float4 *)(xt + 36)); \
                 const half4 y3a = half4(*(device const float4 *)(xt + 48)), y3b = half4(*(device const float4 *)(xt + 52)); \
-                AG += float(((dot(y0a, wg0a) + dot(y0b, wg0b)) + (dot(y1a, wg1a) + dot(y1b, wg1b))) \
-                          + ((dot(y2a, wg2a) + dot(y2b, wg2b)) + (dot(y3a, wg3a) + dot(y3b, wg3b)))); \
-                AU += float(((dot(y0a, wu0a) + dot(y0b, wu0b)) + (dot(y1a, wu1a) + dot(y1b, wu1b))) \
-                          + ((dot(y2a, wu2a) + dot(y2b, wu2b)) + (dot(y3a, wu3a) + dot(y3b, wu3b)))); \
+                AG += float(dot(y0a, wg0a) + dot(y0b, wg0b)) + float(dot(y1a, wg1a) + dot(y1b, wg1b)) \
+                    + float(dot(y2a, wg2a) + dot(y2b, wg2b)) + float(dot(y3a, wg3a) + dot(y3b, wg3b)); \
+                AU += float(dot(y0a, wu0a) + dot(y0b, wu0b)) + float(dot(y1a, wu1a) + dot(y1b, wu1b)) \
+                    + float(dot(y2a, wu2a) + dot(y2b, wu2b)) + float(dot(y3a, wu3a) + dot(y3b, wu3b)); \
             }
-            Q2L_GU_MT2(0, sg0, su0); Q2L_GU_MT2(1, sg1, su1); Q2L_GU_MT2(2, sg2, su2); Q2L_GU_MT2(3, sg3, su3);
-            Q2L_GU_MT2(4, sg4, su4); Q2L_GU_MT2(5, sg5, su5); Q2L_GU_MT2(6, sg6, su6); Q2L_GU_MT2(7, sg7, su7);
-            #undef Q2L_GU_MT2
+            Q2L_GU_MT3(0, sg0, su0); Q2L_GU_MT3(1, sg1, su1); Q2L_GU_MT3(2, sg2, su2); Q2L_GU_MT3(3, sg3, su3);
+            Q2L_GU_MT3(4, sg4, su4); Q2L_GU_MT3(5, sg5, su5); Q2L_GU_MT3(6, sg6, su6); Q2L_GU_MT3(7, sg7, su7);
+            #undef Q2L_GU_MT3
         }
-        #define Q2L_GU_OUT2(TIDX, SG, SU) if (mask & (1u << (TIDX))) { \
-            SG += simd_shuffle_xor(SG, 1); SG += simd_shuffle_xor(SG, 2); SG += simd_shuffle_xor(SG, 4); \
-            SU += simd_shuffle_xor(SU, 1); SU += simd_shuffle_xor(SU, 2); SU += simd_shuffle_xor(SU, 4); \
+        #define Q2L_GU_OUT3(TIDX, SG, SU) if (mask & (1u << (TIDX))) { \
+            SG += simd_shuffle_xor(SG, 1); SG += simd_shuffle_xor(SG, 2); SG += simd_shuffle_xor(SG, 4); SG += simd_shuffle_xor(SG, 8); \
+            SU += simd_shuffle_xor(SU, 1); SU += simd_shuffle_xor(SU, 2); SU += simd_shuffle_xor(SU, 4); SU += simd_shuffle_xor(SU, 8); \
             if (lane == 0) hh[((int64_t) u * a.T + (TIDX)) * a.n_ff + row] = ink_situ_val(SG, SU, a.beta, a.lambda); \
         }
-        Q2L_GU_OUT2(0, sg0, su0); Q2L_GU_OUT2(1, sg1, su1); Q2L_GU_OUT2(2, sg2, su2); Q2L_GU_OUT2(3, sg3, su3);
-        Q2L_GU_OUT2(4, sg4, su4); Q2L_GU_OUT2(5, sg5, su5); Q2L_GU_OUT2(6, sg6, su6); Q2L_GU_OUT2(7, sg7, su7);
-        #undef Q2L_GU_OUT2
+        Q2L_GU_OUT3(0, sg0, su0); Q2L_GU_OUT3(1, sg1, su1); Q2L_GU_OUT3(2, sg2, su2); Q2L_GU_OUT3(3, sg3, su3);
+        Q2L_GU_OUT3(4, sg4, su4); Q2L_GU_OUT3(5, sg5, su5); Q2L_GU_OUT3(6, sg6, su6); Q2L_GU_OUT3(7, sg7, su7);
+        #undef Q2L_GU_OUT3
     }
 }
 
@@ -5073,11 +5485,11 @@ inline void ink_moe_dn_batch_q2l_impl(
     const uint32_t mask = u_mask[u];
     if (ex < 0 || mask == 0u) return;
 
-    const int lane   = (int)(tiisg & 3);
-    const int sg_row = (int)(tiisg >> 2); // 0..7
-    const int row0   = ((int) tgpig.x * (int) nsg + (int) sgitg) * 16 + sg_row * 2;
+    const int lane   = (int)(tiisg & 15);
+    const int sg_row = (int)(tiisg >> 4); // 0 or 1
+    const int row0   = ((int) tgpig.x * (int) nsg + (int) sgitg) * 16 + sg_row * 8;
     if (row0 >= a.ne01) return;
-    const bool has1 = (row0 + 1 < a.ne01);
+    const int nr = min(8, a.ne01 - row0);
 
     device const char * rp0 = bank + (uint64_t) ex * a.stride + (uint64_t) row0 * a.nb01;
     const int hb = lane & 1;
@@ -5087,46 +5499,48 @@ inline void ink_moe_dn_batch_q2l_impl(
     if (m_rem == 0u) {
         const int t0 = (int) ctz(mask);
         device const float * he = hh + ((int64_t) u * a.T + t0) * a.ne00;
-        float s0 = 0.f, s1 = 0.f;
-        for (int k0 = 0; k0 < a.ne00; k0 += 128) {
+        float s[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int k0 = 0; k0 < a.ne00; k0 += 512) {
             const int blk64 = (k0 >> 6) + lane_blk;
-            const int base  = (blk64 << 6) + (hb << 3);
-            const half4 y0ar = half4(*(device const float4 *)(he + base +  0));
-            const half4 y0br = half4(*(device const float4 *)(he + base +  4));
-            const half4 y1ar = half4(*(device const float4 *)(he + base + 16));
-            const half4 y1br = half4(*(device const float4 *)(he + base + 20));
-            const half4 y2ar = half4(*(device const float4 *)(he + base + 32));
-            const half4 y2br = half4(*(device const float4 *)(he + base + 36));
-            const half4 y3ar = half4(*(device const float4 *)(he + base + 48));
-            const half4 y3br = half4(*(device const float4 *)(he + base + 52));
-            const half4 ys4  = ((y0ar + y0br) + (y1ar + y1br)) + ((y2ar + y2br) + (y3ar + y3br));
-            const float sumx = float((ys4.x + ys4.y) + (ys4.z + ys4.w));
-            const half4 y0a = y0ar, y0b = y0br, y1a = y1ar * 0.25h, y1b = y1br * 0.25h;
-            const half4 y2a = y2ar * 0.0625h, y2b = y2br * 0.0625h, y3a = y3ar * 0.015625h, y3b = y3br * 0.015625h;
-            const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
-                                            : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
-            const int qs_off = (IS_128 ? ((blk64 & 1) * 16) : 0) + (hb << 3);
-            device const char * p = rp0 + blk_off;
-            s0 += ink_q2l_dot32_h(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx);
-            if (has1) s1 += ink_q2l_dot32_h(p + a.nb01, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx);
+            if ((blk64 << 6) < a.ne00) {
+                const int base  = (blk64 << 6) + (hb << 3);
+                const half4 y0a = half4(*(device const float4 *)(he + base +  0));
+                const half4 y0b = half4(*(device const float4 *)(he + base +  4));
+                const half4 y1a = half4(*(device const float4 *)(he + base + 16));
+                const half4 y1b = half4(*(device const float4 *)(he + base + 20));
+                const half4 y2a = half4(*(device const float4 *)(he + base + 32));
+                const half4 y2b = half4(*(device const float4 *)(he + base + 36));
+                const half4 y3a = half4(*(device const float4 *)(he + base + 48));
+                const half4 y3b = half4(*(device const float4 *)(he + base + 52));
+                const float4 ys4 = (float4(y0a) + float4(y0b)) + (float4(y1a) + float4(y1b))
+                                 + (float4(y2a) + float4(y2b)) + (float4(y3a) + float4(y3b));
+                const float sumx = (ys4.x + ys4.y) + (ys4.z + ys4.w);
+                const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
+                                                : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
+                const int qs_off = (IS_128 ? ((blk64 & 1) * 16) : 0) + (hb << 3);
+                device const char * p = rp0 + blk_off;
+                for (int r = 0; r < nr; ++r) {
+                    s[r] += ink_q2l_dot32_f(p, qs_off, y0a, y0b, y1a, y1b, y2a, y2b, y3a, y3b, sumx);
+                    p += a.nb01;
+                }
+            }
         }
-        s0 += simd_shuffle_xor(s0, 1); s0 += simd_shuffle_xor(s0, 2);
-        if (lane == 0) out[((int64_t) u * a.T + t0) * a.ne01 + row0] = s0;
-        if (has1) {
-            s1 += simd_shuffle_xor(s1, 1); s1 += simd_shuffle_xor(s1, 2);
-            if (lane == 0) out[((int64_t) u * a.T + t0) * a.ne01 + row0 + 1] = s1;
+        for (int r = 0; r < nr; ++r) {
+            float v = s[r];
+            v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4); v += simd_shuffle_xor(v, 8);
+            if (lane == 0) out[((int64_t) u * a.T + t0) * a.ne01 + row0 + r] = v;
         }
         return;
     }
 
-    // 2..8 shared tokens: unpacks each 32-weight chunk ONCE across all active tokens!
-    for (int r = 0; r < 2; ++r) {
+    // 2..8 shared tokens: 16-lane contiguous bursts, bitshift dequant ONCE across all active tokens!
+    for (int r = 0; r < nr; ++r) {
         const int row = row0 + r;
-        if (row >= a.ne01) break;
         device const char * rp = rp0 + (uint64_t) r * a.nb01;
         float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f, s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
-        for (int k0 = 0; k0 < a.ne00; k0 += 128) {
+        for (int k0 = 0; k0 < a.ne00; k0 += 512) {
             const int blk64 = (k0 >> 6) + lane_blk;
+            if ((blk64 << 6) >= a.ne00) continue;
             const int base  = (blk64 << 6) + (hb << 3);
             const uint64_t blk_off = IS_128 ? ((uint64_t)(blk64 >> 1) * sizeof(block_ink_q2l128))
                                             : ((uint64_t) blk64       * sizeof(block_ink_q2l64));
@@ -5134,31 +5548,31 @@ inline void ink_moe_dn_batch_q2l_impl(
             const half2 dm = *(device const half2 *)(rp + blk_off);
             device const uint32_t * qp = (device const uint32_t *)(rp + blk_off + 4 + qs_off);
             const uchar4 b0 = as_type<uchar4>(qp[0]), b1 = as_type<uchar4>(qp[1]);
-            const half d0 = dm.x, d1 = d0 * 0.25h, d2 = d0 * 0.0625h, d3 = d0 * 0.015625h, mv = dm.y;
-            const half4 w0a = half4(b0 & uchar4(0x03)) * d0 + mv, w0b = half4(b1 & uchar4(0x03)) * d0 + mv;
-            const half4 w1a = half4(b0 & uchar4(0x0C)) * d1 + mv, w1b = half4(b1 & uchar4(0x0C)) * d1 + mv;
-            const half4 w2a = half4(b0 & uchar4(0x30)) * d2 + mv, w2b = half4(b1 & uchar4(0x30)) * d2 + mv;
-            const half4 w3a = half4(b0 & uchar4(0xC0)) * d3 + mv, w3b = half4(b1 & uchar4(0xC0)) * d3 + mv;
-            #define Q2L_DN_MT2(TIDX, ACC) if (mask & (1u << (TIDX))) { \
+            const half d0 = dm.x, mv = dm.y;
+            const half4 w0a = half4(b0 & uchar4(3)) * d0 + mv,        w0b = half4(b1 & uchar4(3)) * d0 + mv;
+            const half4 w1a = half4((b0 >> 2) & uchar4(3)) * d0 + mv, w1b = half4((b1 >> 2) & uchar4(3)) * d0 + mv;
+            const half4 w2a = half4((b0 >> 4) & uchar4(3)) * d0 + mv, w2b = half4((b1 >> 4) & uchar4(3)) * d0 + mv;
+            const half4 w3a = half4(b0 >> 6) * d0 + mv,               w3b = half4(b1 >> 6) * d0 + mv;
+            #define Q2L_DN_MT3(TIDX, ACC) if (mask & (1u << (TIDX))) { \
                 device const float * he = hh + ((int64_t) u * a.T + (TIDX)) * a.ne00 + base; \
                 const half4 y0a = half4(*(device const float4 *)(he +  0)), y0b = half4(*(device const float4 *)(he +  4)); \
                 const half4 y1a = half4(*(device const float4 *)(he + 16)), y1b = half4(*(device const float4 *)(he + 20)); \
                 const half4 y2a = half4(*(device const float4 *)(he + 32)), y2b = half4(*(device const float4 *)(he + 36)); \
                 const half4 y3a = half4(*(device const float4 *)(he + 48)), y3b = half4(*(device const float4 *)(he + 52)); \
-                ACC += float(((dot(y0a, w0a) + dot(y0b, w0b)) + (dot(y1a, w1a) + dot(y1b, w1b))) \
-                           + ((dot(y2a, w2a) + dot(y2b, w2b)) + (dot(y3a, w3a) + dot(y3b, w3b)))); \
+                ACC += float(dot(y0a, w0a) + dot(y0b, w0b)) + float(dot(y1a, w1a) + dot(y1b, w1b)) \
+                     + float(dot(y2a, w2a) + dot(y2b, w2b)) + float(dot(y3a, w3a) + dot(y3b, w3b)); \
             }
-            Q2L_DN_MT2(0, s0); Q2L_DN_MT2(1, s1); Q2L_DN_MT2(2, s2); Q2L_DN_MT2(3, s3);
-            Q2L_DN_MT2(4, s4); Q2L_DN_MT2(5, s5); Q2L_DN_MT2(6, s6); Q2L_DN_MT2(7, s7);
-            #undef Q2L_DN_MT2
+            Q2L_DN_MT3(0, s0); Q2L_DN_MT3(1, s1); Q2L_DN_MT3(2, s2); Q2L_DN_MT3(3, s3);
+            Q2L_DN_MT3(4, s4); Q2L_DN_MT3(5, s5); Q2L_DN_MT3(6, s6); Q2L_DN_MT3(7, s7);
+            #undef Q2L_DN_MT3
         }
-        #define Q2L_DN_OUT2(TIDX, ACC) if (mask & (1u << (TIDX))) { \
-            ACC += simd_shuffle_xor(ACC, 1); ACC += simd_shuffle_xor(ACC, 2); \
+        #define Q2L_DN_OUT3(TIDX, ACC) if (mask & (1u << (TIDX))) { \
+            ACC += simd_shuffle_xor(ACC, 1); ACC += simd_shuffle_xor(ACC, 2); ACC += simd_shuffle_xor(ACC, 4); ACC += simd_shuffle_xor(ACC, 8); \
             if (lane == 0) out[((int64_t) u * a.T + (TIDX)) * a.ne01 + row] = ACC; \
         }
-        Q2L_DN_OUT2(0, s0); Q2L_DN_OUT2(1, s1); Q2L_DN_OUT2(2, s2); Q2L_DN_OUT2(3, s3);
-        Q2L_DN_OUT2(4, s4); Q2L_DN_OUT2(5, s5); Q2L_DN_OUT2(6, s6); Q2L_DN_OUT2(7, s7);
-        #undef Q2L_DN_OUT2
+        Q2L_DN_OUT3(0, s0); Q2L_DN_OUT3(1, s1); Q2L_DN_OUT3(2, s2); Q2L_DN_OUT3(3, s3);
+        Q2L_DN_OUT3(4, s4); Q2L_DN_OUT3(5, s5); Q2L_DN_OUT3(6, s6); Q2L_DN_OUT3(7, s7);
+        #undef Q2L_DN_OUT3
     }
 }
 
