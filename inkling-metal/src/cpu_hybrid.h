@@ -4,6 +4,7 @@
 #pragma once
 
 #include "cpu_tables.h"
+#include "inkpack.h"
 #include "ggml.h"
 
 #include <algorithm>
@@ -164,6 +165,10 @@ struct PackedX {
     alignas(64) float  x16[MAX_N];
 #endif
     alignas(64) float sum32[MAX_N / 32]; // 32-elem sums for IQ1_S
+    alignas(64) float sum64[MAX_N / 64]; // 64-elem sums for INK_Q2L64 (FP16)
+    alignas(64) float sum128[MAX_N / 128]; // 128-elem sums for INK_Q2L128 (FP16)
+    alignas(64) float sum64_q8[MAX_N / 64]; // 64-elem sums of quantized q8*d8 for exact SDOT cancellation
+    alignas(64) float sum128_q8[MAX_N / 128];
     alignas(64) int8_t q8[MAX_N];        // Q8_K int8 quants (per 256-elem block) for ARM NEON SDOT
     alignas(64) float  d8[MAX_N / 256];  // Q8_K scales
     bool has_q8 = false;
@@ -174,10 +179,8 @@ struct PackedX {
 #if INK_ARM_NEON_FP16
             float32x4_t vmax = vdupq_n_f32(0.0f);
             for (int i = 0; i < 256; i += 16) {
-                vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(xb + i +  0)));
-                vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(xb + i +  4)));
-                vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(xb + i +  8)));
-                vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(xb + i + 12)));
+                vmax = vmaxq_f32(vmax, vmaxq_f32(vmaxq_f32(vabsq_f32(vld1q_f32(xb + i +  0)), vabsq_f32(vld1q_f32(xb + i +  4))),
+                                                 vmaxq_f32(vabsq_f32(vld1q_f32(xb + i +  8)), vabsq_f32(vld1q_f32(xb + i + 12)))));
             }
             const float amax = vmaxvq_f32(vmax);
             const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
@@ -185,25 +188,41 @@ struct PackedX {
             d8[b] = scale;
             const float32x4_t vinv = vdupq_n_f32(inv);
             int8_t * dst = q8 + b * 256;
-            for (int i = 0; i < 256; i += 16) {
-                int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + i +  0), vinv));
-                int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + i +  4), vinv));
-                int32x4_t i2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + i +  8), vinv));
-                int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + i + 12), vinv));
-                int16x8_t s0 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
-                int16x8_t s1 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
-                vst1q_s8(dst + i, vcombine_s8(vqmovn_s16(s0), vqmovn_s16(s1)));
+            for (int q = 0; q < 4; ++q) {
+                int32_t qs = 0;
+                for (int i = q * 64; i < (q + 1) * 64; i += 16) {
+                    int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + i +  0), vinv));
+                    int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + i +  4), vinv));
+                    int32x4_t i2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + i +  8), vinv));
+                    int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + i + 12), vinv));
+                    int16x8_t s0 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+                    int16x8_t s1 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+                    int8x16_t vq = vcombine_s8(vqmovn_s16(s0), vqmovn_s16(s1));
+                    vst1q_s8(dst + i, vq);
+                    qs += vaddlvq_s8(vq);
+                }
+                sum64_q8[b * 4 + q] = (float) qs * scale;
             }
+            sum128_q8[b * 2 + 0] = sum64_q8[b * 4 + 0] + sum64_q8[b * 4 + 1];
+            sum128_q8[b * 2 + 1] = sum64_q8[b * 4 + 2] + sum64_q8[b * 4 + 3];
 #else
             float amax = 0.0f;
             for (int i = 0; i < 256; ++i) amax = fmaxf(amax, fabsf(xb[i]));
             const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
             const float inv = scale > 0.0f ? 127.0f / amax : 0.0f;
             d8[b] = scale;
-            for (int i = 0; i < 256; ++i) {
-                int v = (int) lroundf(xb[i] * inv);
-                q8[b * 256 + i] = (int8_t) (v < -127 ? -127 : (v > 127 ? 127 : v));
+            for (int q = 0; q < 4; ++q) {
+                int32_t qs = 0;
+                for (int i = q * 64; i < (q + 1) * 64; ++i) {
+                    int v = (int) lroundf(xb[i] * inv);
+                    int8_t iv = (int8_t)(v < -127 ? -127 : (v > 127 ? 127 : v));
+                    q8[b * 256 + i] = iv;
+                    qs += iv;
+                }
+                sum64_q8[b * 4 + q] = (float) qs * scale;
             }
+            sum128_q8[b * 2 + 0] = sum64_q8[b * 4 + 0] + sum64_q8[b * 4 + 1];
+            sum128_q8[b * 2 + 1] = sum64_q8[b * 4 + 2] + sum64_q8[b * 4 + 3];
 #endif
         }
         has_q8 = true;
@@ -231,6 +250,8 @@ struct PackedX {
             sum32[i >> 5] = s;
         }
 #endif
+        for (int b = 0; b < n / 64; ++b) sum64[b] = sum32[2 * b] + sum32[2 * b + 1];
+        for (int b = 0; b < n / 128; ++b) sum128[b] = sum64[2 * b] + sum64[2 * b + 1];
     }
 };
 
@@ -245,7 +266,9 @@ struct PackedH {
     alignas(64) float  h_lin[MAX_FF];
 #endif
     alignas(64) float sum64[MAX_FF / 64];
-    alignas(64) int8_t h_q2_q8[MAX_FF]; // de-interleaved int8 for Q2_0 SDOT
+    alignas(64) float sum128[MAX_FF / 128];
+    alignas(64) int8_t h_q2_q8[MAX_FF];  // de-interleaved int8 for Q2_0 SDOT
+    alignas(64) int8_t h_lin_q8[MAX_FF]; // linear int8 for INK_Q2L SDOT (zero vld4q!)
     alignas(64) float  dh[MAX_FF / 64];
 
     void pack_for_q2_q8(const float * h, int n_ff) {
@@ -334,13 +357,71 @@ struct PackedH {
 
     void pack_linear(const float * h, int n_ff) {
 #if INK_ARM_NEON_FP16
-        for (int i = 0; i < n_ff; i += 8) {
-            float16x8_t v = vcombine_f16(vcvt_f16_f32(vld1q_f32(h + i)), vcvt_f16_f32(vld1q_f32(h + i + 4)));
-            vst1q_f16(h_lin + i, v);
+        for (int b = 0; b < n_ff; b += 64) {
+            float16x8_t vs = vdupq_n_f16((__fp16)0.0f);
+            for (int k = 0; k < 8; ++k) {
+                float16x8_t v = vcombine_f16(vcvt_f16_f32(vld1q_f32(h + b + k * 8)),
+                                             vcvt_f16_f32(vld1q_f32(h + b + k * 8 + 4)));
+                vst1q_f16(h_lin + b + k * 8, v);
+                vs = vaddq_f16(vs, v);
+            }
+            sum64[b >> 6] = vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(vs)), vcvt_f32_f16(vget_high_f16(vs))));
         }
 #else
-        memcpy(h_lin, h, (size_t) n_ff * sizeof(float));
+        for (int b = 0; b < n_ff; b += 64) {
+            float s = 0.0f;
+            for (int j = 0; j < 64; ++j) { h_lin[b + j] = h[b + j]; s += h[b + j]; }
+            sum64[b >> 6] = s;
+        }
 #endif
+        for (int b = 0; b < n_ff / 128; ++b) sum128[b] = sum64[2 * b] + sum64[2 * b + 1];
+    }
+
+    void pack_for_q2l_q8(const float * h, int n_ff) {
+        for (int b = 0; b < n_ff; b += 64) {
+            const float * hb = h + b;
+#if INK_ARM_NEON_FP16
+            float32x4_t vmax = vdupq_n_f32(0.0f);
+            for (int i = 0; i < 64; i += 16) {
+                vmax = vmaxq_f32(vmax, vmaxq_f32(vmaxq_f32(vabsq_f32(vld1q_f32(hb + i +  0)), vabsq_f32(vld1q_f32(hb + i +  4))),
+                                                 vmaxq_f32(vabsq_f32(vld1q_f32(hb + i +  8)), vabsq_f32(vld1q_f32(hb + i + 12)))));
+            }
+            const float amax = vmaxvq_f32(vmax);
+            const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+            const float inv = scale > 0.0f ? 127.0f / amax : 0.0f;
+            dh[b >> 6] = scale;
+            const float32x4_t vinv = vdupq_n_f32(inv);
+            int8_t * dst = h_lin_q8 + b;
+            int32_t qs = 0;
+            for (int i = 0; i < 64; i += 16) {
+                int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(hb + i +  0), vinv));
+                int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(hb + i +  4), vinv));
+                int32x4_t i2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(hb + i +  8), vinv));
+                int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(hb + i + 12), vinv));
+                int16x8_t s0 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+                int16x8_t s1 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+                int8x16_t vq = vcombine_s8(vqmovn_s16(s0), vqmovn_s16(s1));
+                vst1q_s8(dst + i, vq);
+                qs += vaddlvq_s8(vq);
+            }
+            sum64[b >> 6] = (float) qs * scale;
+#else
+            float amax = 0.0f;
+            for (int j = 0; j < 64; ++j) amax = fmaxf(amax, fabsf(hb[j]));
+            const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+            const float inv = scale > 0.0f ? 127.0f / amax : 0.0f;
+            dh[b >> 6] = scale;
+            int32_t qs = 0;
+            for (int j = 0; j < 64; ++j) {
+                int v = (int) lroundf(hb[j] * inv);
+                int8_t iv = (int8_t)(v < -127 ? -127 : (v > 127 ? 127 : v));
+                h_lin_q8[b + j] = iv;
+                qs += iv;
+            }
+            sum64[b >> 6] = (float) qs * scale;
+#endif
+        }
+        for (int b = 0; b < n_ff / 128; ++b) sum128[b] = sum64[2 * b] + sum64[2 * b + 1];
     }
 };
 
@@ -1069,6 +1150,169 @@ static inline void dot_q2_0_sdot_rows(
     }
 }
 
+// ------------------------------------------------------------------ ARM NEON Zero-LUT INK_Q2L64 & INK_Q2L128
+// Helper: dot 64 byte-striped 2-bit quants qs[16] against linear FP16 x[0..63]
+static inline float q2l_chunk64_dot_fp16(const uint8_t * qs, const __fp16 * xp) {
+    const uint8x16_t m3  = vdupq_n_u8(3);
+    const uint8x16_t raw = vld1q_u8(qs);
+    const uint8x16_t q0  = vandq_u8(raw, m3);
+    const uint8x16_t q1  = vandq_u8(vshrq_n_u8(raw, 2), m3);
+    const uint8x16_t q2  = vandq_u8(vshrq_n_u8(raw, 4), m3);
+    const uint8x16_t q3  = vshrq_n_u8(raw, 6);
+    float16x8_t acc0 = vmulq_f16(vcvtq_f16_u16(vmovl_u8(vget_low_u8(q0))),  vld1q_f16(xp +  0));
+    float16x8_t acc1 = vmulq_f16(vcvtq_f16_u16(vmovl_u8(vget_high_u8(q0))), vld1q_f16(xp +  8));
+    acc0 = vfmaq_f16(acc0, vcvtq_f16_u16(vmovl_u8(vget_low_u8(q1))),  vld1q_f16(xp + 16));
+    acc1 = vfmaq_f16(acc1, vcvtq_f16_u16(vmovl_u8(vget_high_u8(q1))), vld1q_f16(xp + 24));
+    acc0 = vfmaq_f16(acc0, vcvtq_f16_u16(vmovl_u8(vget_low_u8(q2))),  vld1q_f16(xp + 32));
+    acc1 = vfmaq_f16(acc1, vcvtq_f16_u16(vmovl_u8(vget_high_u8(q2))), vld1q_f16(xp + 40));
+    acc0 = vfmaq_f16(acc0, vcvtq_f16_u16(vmovl_u8(vget_low_u8(q3))),  vld1q_f16(xp + 48));
+    acc1 = vfmaq_f16(acc1, vcvtq_f16_u16(vmovl_u8(vget_high_u8(q3))), vld1q_f16(xp + 56));
+    return hsum_f16x8(vaddq_f16(acc0, acc1));
+}
+
+// Helper: dot 64 byte-striped 2-bit quants qs[16] against linear int8 x[0..63] via 4x SDOT
+static inline int32_t q2l_chunk64_dot_sdot(const uint8_t * qs, const int8_t * xp) {
+    const uint8x16_t m3  = vdupq_n_u8(3);
+    const int32x4_t  z0  = vdupq_n_s32(0);
+    const uint8x16_t raw = vld1q_u8(qs);
+    const int8x16_t  q0  = vreinterpretq_s8_u8(vandq_u8(raw, m3));
+    const int8x16_t  q1  = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(raw, 2), m3));
+    const int8x16_t  q2  = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(raw, 4), m3));
+    const int8x16_t  q3  = vreinterpretq_s8_u8(vshrq_n_u8(raw, 6));
+    int32x4_t acc = vdotq_s32(z0,  q0, vld1q_s8(xp +  0));
+    acc           = vdotq_s32(acc, q1, vld1q_s8(xp + 16));
+    acc           = vdotq_s32(acc, q2, vld1q_s8(xp + 32));
+    acc           = vdotq_s32(acc, q3, vld1q_s8(xp + 48));
+    return vaddvq_s32(acc);
+}
+
+// Interleaved [g_r, u_r] gate_up + situ for INK_Q2L64 / INK_Q2L128 (FP16 NEON)
+template<bool IS_128>
+static inline void dot_pair_q2l_fp16(
+        const uint8_t * ebase, size_t nb01, int r, int n_embd,
+        const PackedX & px, float & out_g, float & out_u) {
+    const uint8_t * rg = ebase + (size_t)(2 * r)     * nb01;
+    const uint8_t * ru = ebase + (size_t)(2 * r + 1) * nb01;
+    float sg = 0.0f, su = 0.0f;
+    if (IS_128) {
+        const auto * bg = (const inkpack::blk_q2l128 *) rg;
+        const auto * bu = (const inkpack::blk_q2l128 *) ru;
+        const int nb = n_embd / 128;
+        for (int ib = 0; ib < nb; ++ib) {
+            const __fp16 * xp = px.x16 + ib * 128;
+            const float sx = px.sum128[ib];
+            sg += fp16_to_f32(bg[ib].d) * (q2l_chunk64_dot_fp16(bg[ib].qs, xp) + q2l_chunk64_dot_fp16(bg[ib].qs + 16, xp + 64))
+                + fp16_to_f32(bg[ib].m) * sx;
+            su += fp16_to_f32(bu[ib].d) * (q2l_chunk64_dot_fp16(bu[ib].qs, xp) + q2l_chunk64_dot_fp16(bu[ib].qs + 16, xp + 64))
+                + fp16_to_f32(bu[ib].m) * sx;
+        }
+    } else {
+        const auto * bg = (const inkpack::blk_q2l64 *) rg;
+        const auto * bu = (const inkpack::blk_q2l64 *) ru;
+        const int nb = n_embd / 64;
+        for (int ib = 0; ib < nb; ++ib) {
+            const __fp16 * xp = px.x16 + ib * 64;
+            const float sx = px.sum64[ib];
+            sg += fp16_to_f32(bg[ib].d) * q2l_chunk64_dot_fp16(bg[ib].qs, xp) + fp16_to_f32(bg[ib].m) * sx;
+            su += fp16_to_f32(bu[ib].d) * q2l_chunk64_dot_fp16(bu[ib].qs, xp) + fp16_to_f32(bu[ib].m) * sx;
+        }
+    }
+    out_g = sg; out_u = su;
+}
+
+// Interleaved [g_r, u_r] gate_up + situ for INK_Q2L64 / INK_Q2L128 (SDOT NEON)
+template<bool IS_128>
+static inline void dot_pair_q2l_sdot(
+        const uint8_t * ebase, size_t nb01, int r, int n_embd,
+        const PackedX & px, float & out_g, float & out_u) {
+    const uint8_t * rg = ebase + (size_t)(2 * r)     * nb01;
+    const uint8_t * ru = ebase + (size_t)(2 * r + 1) * nb01;
+    float sg = 0.0f, su = 0.0f;
+    if (IS_128) {
+        const auto * bg = (const inkpack::blk_q2l128 *) rg;
+        const auto * bu = (const inkpack::blk_q2l128 *) ru;
+        const int nb = n_embd / 128;
+        for (int ib = 0; ib < nb; ++ib) {
+            const int8_t * xp = px.q8 + ib * 128;
+            const float dx = px.d8[ib >> 1];
+            const float sx = px.sum128_q8[ib];
+            const int32_t ag = q2l_chunk64_dot_sdot(bg[ib].qs, xp) + q2l_chunk64_dot_sdot(bg[ib].qs + 16, xp + 64);
+            const int32_t au = q2l_chunk64_dot_sdot(bu[ib].qs, xp) + q2l_chunk64_dot_sdot(bu[ib].qs + 16, xp + 64);
+            sg += (fp16_to_f32(bg[ib].d) * dx) * (float) ag + fp16_to_f32(bg[ib].m) * sx;
+            su += (fp16_to_f32(bu[ib].d) * dx) * (float) au + fp16_to_f32(bu[ib].m) * sx;
+        }
+    } else {
+        const auto * bg = (const inkpack::blk_q2l64 *) rg;
+        const auto * bu = (const inkpack::blk_q2l64 *) ru;
+        const int nb = n_embd / 64;
+        for (int ib = 0; ib < nb; ++ib) {
+            const int8_t * xp = px.q8 + ib * 64;
+            const float dx = px.d8[ib >> 2];
+            const float sx = px.sum64_q8[ib];
+            sg += (fp16_to_f32(bg[ib].d) * dx) * (float) q2l_chunk64_dot_sdot(bg[ib].qs, xp) + fp16_to_f32(bg[ib].m) * sx;
+            su += (fp16_to_f32(bu[ib].d) * dx) * (float) q2l_chunk64_dot_sdot(bu[ib].qs, xp) + fp16_to_f32(bu[ib].m) * sx;
+        }
+    }
+    out_g = sg; out_u = su;
+}
+
+// Down projection rows for INK_Q2L64 / INK_Q2L128 (FP16 NEON, linear h_lin!)
+template<bool IS_128>
+static inline void dot_q2l_rows_fp16(
+        const uint8_t * ebase, size_t nb01, int r0, int r1, int n_ff,
+        const PackedH & ph, float * out) {
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t * rp = ebase + (size_t) r * nb01;
+        float s = 0.0f;
+        if (IS_128) {
+            const auto * b = (const inkpack::blk_q2l128 *) rp;
+            const int nb = n_ff / 128;
+            for (int ib = 0; ib < nb; ++ib) {
+                const __fp16 * hp = ph.h_lin + ib * 128;
+                s += fp16_to_f32(b[ib].d) * (q2l_chunk64_dot_fp16(b[ib].qs, hp) + q2l_chunk64_dot_fp16(b[ib].qs + 16, hp + 64))
+                   + fp16_to_f32(b[ib].m) * ph.sum128[ib];
+            }
+        } else {
+            const auto * b = (const inkpack::blk_q2l64 *) rp;
+            const int nb = n_ff / 64;
+            for (int ib = 0; ib < nb; ++ib) {
+                s += fp16_to_f32(b[ib].d) * q2l_chunk64_dot_fp16(b[ib].qs, ph.h_lin + ib * 64)
+                   + fp16_to_f32(b[ib].m) * ph.sum64[ib];
+            }
+        }
+        out[r] = s;
+    }
+}
+
+// Down projection rows for INK_Q2L64 / INK_Q2L128 (SDOT NEON, linear h_lin_q8!)
+template<bool IS_128>
+static inline void dot_q2l_rows_sdot(
+        const uint8_t * ebase, size_t nb01, int r0, int r1, int n_ff,
+        const PackedH & ph, float * out) {
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t * rp = ebase + (size_t) r * nb01;
+        float s = 0.0f;
+        if (IS_128) {
+            const auto * b = (const inkpack::blk_q2l128 *) rp;
+            const int nb = n_ff / 128;
+            for (int ib = 0; ib < nb; ++ib) {
+                const int8_t * hp = ph.h_lin_q8 + ib * 128;
+                const float a0 = ph.dh[2 * ib + 0] * (float) q2l_chunk64_dot_sdot(b[ib].qs,      hp);
+                const float a1 = ph.dh[2 * ib + 1] * (float) q2l_chunk64_dot_sdot(b[ib].qs + 16, hp + 64);
+                s += fp16_to_f32(b[ib].d) * (a0 + a1) + fp16_to_f32(b[ib].m) * ph.sum128[ib];
+            }
+        } else {
+            const auto * b = (const inkpack::blk_q2l64 *) rp;
+            const int nb = n_ff / 64;
+            for (int ib = 0; ib < nb; ++ib) {
+                s += (fp16_to_f32(b[ib].d) * ph.dh[ib]) * (float) q2l_chunk64_dot_sdot(b[ib].qs, ph.h_lin_q8 + ib * 64)
+                   + fp16_to_f32(b[ib].m) * ph.sum64[ib];
+            }
+        }
+        out[r] = s;
+    }
+}
+
 #else
 // Clean scalar fallback for non-ARM64 hosts
 static inline void dot_pair_iq2_xxs(const uint8_t * ebase, size_t nb01, int r, int n_ff, int nb, const PackedX & px, const Tables &, float & out_g, float & out_u) {
@@ -1246,6 +1490,88 @@ static inline void dot_pair_iq2_xxs_sdot(const uint8_t * ebase, size_t nb01, int
 static inline void dot_pair_iq2_xs_sdot (const uint8_t * ebase, size_t nb01, int r, int n_ff, int nb, const PackedX & px, const Tables & T, float & g, float & u) { dot_pair_iq2_xs (ebase, nb01, r, n_ff, nb, px, T, g, u); }
 static inline void dot_pair_iq2_s_sdot  (const uint8_t * ebase, size_t nb01, int r, int n_ff, int nb, const PackedX & px, const Tables & T, float & g, float & u) { dot_pair_iq2_s  (ebase, nb01, r, n_ff, nb, px, T, g, u); }
 static inline void dot_q2_0_sdot_rows   (const uint8_t * ebase, size_t nb01, int r0, int r1, int nb64, const PackedH & ph, float * out) { dot_q2_0_rows(ebase, nb01, r0, r1, nb64, ph, out); }
+
+template<bool IS_128>
+static inline void dot_pair_q2l_fp16(const uint8_t * ebase, size_t nb01, int r, int n_embd, const PackedX & px, float & out_g, float & out_u) {
+    auto dot_one = [&](const uint8_t * rp) {
+        float s = 0.0f;
+        if (IS_128) {
+            const auto * b = (const inkpack::blk_q2l128 *) rp;
+            for (int ib = 0; ib < n_embd / 128; ++ib) {
+                const float d = fp16_to_f32(b[ib].d), m = fp16_to_f32(b[ib].m);
+                float acc = 0.0f;
+                for (int c = 0; c < 2; ++c) {
+                    const uint8_t * qs = b[ib].qs + c * 16;
+                    const float * xp = px.x16 + ib * 128 + c * 64;
+                    for (int j = 0; j < 16; ++j) {
+                        uint8_t q = qs[j];
+                        acc += (q & 3) * xp[j] + ((q >> 2) & 3) * xp[j + 16] + ((q >> 4) & 3) * xp[j + 32] + (q >> 6) * xp[j + 48];
+                    }
+                }
+                s += d * acc + m * px.sum128[ib];
+            }
+        } else {
+            const auto * b = (const inkpack::blk_q2l64 *) rp;
+            for (int ib = 0; ib < n_embd / 64; ++ib) {
+                const float d = fp16_to_f32(b[ib].d), m = fp16_to_f32(b[ib].m);
+                const float * xp = px.x16 + ib * 64;
+                float acc = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t q = b[ib].qs[j];
+                    acc += (q & 3) * xp[j] + ((q >> 2) & 3) * xp[j + 16] + ((q >> 4) & 3) * xp[j + 32] + (q >> 6) * xp[j + 48];
+                }
+                s += d * acc + m * px.sum64[ib];
+            }
+        }
+        return s;
+    };
+    out_g = dot_one(ebase + (size_t)(2 * r)     * nb01);
+    out_u = dot_one(ebase + (size_t)(2 * r + 1) * nb01);
+}
+template<bool IS_128>
+static inline void dot_pair_q2l_sdot(const uint8_t * ebase, size_t nb01, int r, int n_embd, const PackedX & px, float & g, float & u) {
+    dot_pair_q2l_fp16<IS_128>(ebase, nb01, r, n_embd, px, g, u);
+}
+template<bool IS_128>
+static inline void dot_q2l_rows_fp16(const uint8_t * ebase, size_t nb01, int r0, int r1, int n_ff, const PackedH & ph, float * out) {
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t * rp = ebase + (size_t) r * nb01;
+        float s = 0.0f;
+        if (IS_128) {
+            const auto * b = (const inkpack::blk_q2l128 *) rp;
+            for (int ib = 0; ib < n_ff / 128; ++ib) {
+                const float d = fp16_to_f32(b[ib].d), m = fp16_to_f32(b[ib].m);
+                float acc = 0.0f;
+                for (int c = 0; c < 2; ++c) {
+                    const uint8_t * qs = b[ib].qs + c * 16;
+                    const float * hp = ph.h_lin + ib * 128 + c * 64;
+                    for (int j = 0; j < 16; ++j) {
+                        uint8_t q = qs[j];
+                        acc += (q & 3) * hp[j] + ((q >> 2) & 3) * hp[j + 16] + ((q >> 4) & 3) * hp[j + 32] + (q >> 6) * hp[j + 48];
+                    }
+                }
+                s += d * acc + m * ph.sum128[ib];
+            }
+        } else {
+            const auto * b = (const inkpack::blk_q2l64 *) rp;
+            for (int ib = 0; ib < n_ff / 64; ++ib) {
+                const float d = fp16_to_f32(b[ib].d), m = fp16_to_f32(b[ib].m);
+                const float * hp = ph.h_lin + ib * 64;
+                float acc = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t q = b[ib].qs[j];
+                    acc += (q & 3) * hp[j] + ((q >> 2) & 3) * hp[j + 16] + ((q >> 4) & 3) * hp[j + 32] + (q >> 6) * hp[j + 48];
+                }
+                s += d * acc + m * ph.sum64[ib];
+            }
+        }
+        out[r] = s;
+    }
+}
+template<bool IS_128>
+static inline void dot_q2l_rows_sdot(const uint8_t * ebase, size_t nb01, int r0, int r1, int n_ff, const PackedH & ph, float * out) {
+    dot_q2l_rows_fp16<IS_128>(ebase, nb01, r0, r1, n_ff, ph, out);
+}
 #endif
 
 // ------------------------------------------------------------------ Dispatch helper for gate_up + situ slice [r0, r1)
@@ -1397,6 +1723,44 @@ public:
             const int r0 = (tid * n_embd) / nt;
             const int r1 = ((tid + 1) * n_embd) / nt;
             run_dn_slice(dn_type, dn_ptr, dn_nb01, n_ff, ph_, r0, r1, y_out, use_sdot);
+        });
+    }
+
+    // Execute 1 complete Zero-LUT INK_Q2L MoE expert (interleaved gate_up + situ + down) across all P-cores!
+    void run_expert_q2l(
+            uint8_t gu_dtype, const uint8_t * gu_ptr, size_t gu_nb01,
+            uint8_t dn_dtype, const uint8_t * dn_ptr, size_t dn_nb01,
+            int n_embd, int n_ff, float beta, float lambda,
+            const PackedX & px, float * y_out, bool use_sdot = false) {
+        const bool gu_128 = (gu_dtype == inkpack::DTYPE_Q2L128);
+        const bool dn_128 = (dn_dtype == inkpack::DTYPE_Q2L128);
+        parallel_for([&](int tid, int nt) {
+            const int r0 = (tid * n_ff) / nt;
+            const int r1 = ((tid + 1) * n_ff) / nt;
+            for (int r = r0; r < r1; ++r) {
+                float g = 0.0f, u = 0.0f;
+                if (use_sdot && px.has_q8) {
+                    if (gu_128) dot_pair_q2l_sdot<true> (gu_ptr, gu_nb01, r, n_embd, px, g, u);
+                    else        dot_pair_q2l_sdot<false>(gu_ptr, gu_nb01, r, n_embd, px, g, u);
+                } else {
+                    if (gu_128) dot_pair_q2l_fp16<true> (gu_ptr, gu_nb01, r, n_embd, px, g, u);
+                    else        dot_pair_q2l_fp16<false>(gu_ptr, gu_nb01, r, n_embd, px, g, u);
+                }
+                h_tmp_[r] = situ_scalar(g, u, beta, lambda);
+            }
+        });
+        if (use_sdot) ph_.pack_for_q2l_q8(h_tmp_, n_ff);
+        else          ph_.pack_linear    (h_tmp_, n_ff);
+        parallel_for([&](int tid, int nt) {
+            const int r0 = (tid * n_embd) / nt;
+            const int r1 = ((tid + 1) * n_embd) / nt;
+            if (use_sdot) {
+                if (dn_128) dot_q2l_rows_sdot<true> (dn_ptr, dn_nb01, r0, r1, n_ff, ph_, y_out);
+                else        dot_q2l_rows_sdot<false>(dn_ptr, dn_nb01, r0, r1, n_ff, ph_, y_out);
+            } else {
+                if (dn_128) dot_q2l_rows_fp16<true> (dn_ptr, dn_nb01, r0, r1, n_ff, ph_, y_out);
+                else        dot_q2l_rows_fp16<false>(dn_ptr, dn_nb01, r0, r1, n_ff, ph_, y_out);
+            }
         });
     }
 
