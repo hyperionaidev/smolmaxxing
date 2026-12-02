@@ -222,6 +222,7 @@ struct Engine::Impl {
 
     int fd = -1, fd_emb = -1;
     bool is_pack = false;
+    int n_ff = N_FF; // dynamic for .inkpack neuron pruning (1152, 1024, 896, ...)
     void * pack_mmap = nullptr;
     size_t pack_mmap_size = 0;
     id<MTLBuffer> res = nil;
@@ -716,6 +717,10 @@ struct Engine::Impl {
             err = ".inkpack shape mismatch"; return false;
         }
         is_pack = true;
+        n_ff = (int) hdr->n_ff;
+        if (n_ff <= 0 || n_ff > N_FF || (n_ff % 128) != 0) {
+            err = ".inkpack unsupported n_ff (must be multiple of 128 <= 1152)"; return false;
+        }
         eps = hdr->eps; qk_clip = hdr->qk_clip; rel_clip = hdr->rel_clip;
         log_alpha = hdr->log_alpha; log_floor = (int) hdr->log_floor; rel_extent = (int) hdr->rel_extent;
         situ_beta = hdr->situ_beta; situ_lambda = hdr->situ_lambda;
@@ -1717,7 +1722,7 @@ struct Engine::Impl {
             if (is_pack) {
                 const Layer & l = L[job.ip];
                 const size_t gu_nb01 = inkpack::moe_row_bytes((inkpack::MoeDtype) l.gu_q2l_dtype, N_EMBD);
-                const size_t dn_nb01 = inkpack::moe_row_bytes((inkpack::MoeDtype) l.dn_q2l_dtype, N_FF);
+                const size_t dn_nb01 = inkpack::moe_row_bytes((inkpack::MoeDtype) l.dn_q2l_dtype, n_ff);
                 const int32_t * ids = (const int32_t *) b_ids.contents + (size_t) job.il * N_USED;
                 const int gpu_k = job.eff_topk - job.cpu_k;
                 bool any = false;
@@ -1733,7 +1738,7 @@ struct Engine::Impl {
                         cpu_pool.run_expert_q2l(
                             l.gu_q2l_dtype, mb + l.gu_pack_off + (size_t) ex * l.gu_pack_stride, gu_nb01,
                             l.dn_q2l_dtype, mb + l.dn_pack_off + (size_t) ex * l.dn_pack_stride, dn_nb01,
-                            N_EMBD, N_FF, situ_beta, situ_lambda, cpu_px, y_dst, cpu_moe_sdot);
+                            N_EMBD, n_ff, situ_beta, situ_lambda, cpu_px, y_dst, cpu_moe_sdot);
                         cpu_exp_n++;
                     }
                 }
@@ -2541,7 +2546,7 @@ struct Engine::Impl {
             const bool dn_128 = (l.dn_q2l_dtype == inkpack::DTYPE_Q2L128);
             {
                 struct { int32_t ne00, n_ff; uint64_t nb01, stride; float beta, lambda; } a = {
-                    N_EMBD, N_FF, inkpack::moe_row_bytes((inkpack::MoeDtype) l.gu_q2l_dtype, N_EMBD),
+                    N_EMBD, n_ff, inkpack::moe_row_bytes((inkpack::MoeDtype) l.gu_q2l_dtype, N_EMBD),
                     l.gu_pack_stride, situ_beta, situ_lambda
                 };
                 [enc setComputePipelineState:pipe_lit(gu_128 ? "ink_moe_gu_situ_q2l128" : "ink_moe_gu_situ_q2l64")];
@@ -2550,12 +2555,12 @@ struct Engine::Impl {
                 [enc setBuffer:b_x offset:0 atIndex:2];
                 [enc setBuffer:b_ids offset:off atIndex:3];
                 [enc setBuffer:b_h_d offset:0 atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((N_FF + 7) / 8, 1, gpu_k) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((n_ff + 7) / 8, 1, gpu_k) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
             }
             bar();
             if (eff_cpu_k == 0 && fused_dn == 1) {
                 struct { int32_t ne00, ne01; uint64_t nb01, stride; int32_t n_active; } a = {
-                    N_FF, N_EMBD, inkpack::moe_row_bytes((inkpack::MoeDtype) l.dn_q2l_dtype, N_FF),
+                    n_ff, N_EMBD, inkpack::moe_row_bytes((inkpack::MoeDtype) l.dn_q2l_dtype, n_ff),
                     l.dn_pack_stride, gpu_k
                 };
                 [enc setComputePipelineState:pipe_lit(dn_128 ? "ink_moe_dn_reduce_q2l128" : "ink_moe_dn_reduce_q2l64")];
@@ -2569,7 +2574,7 @@ struct Engine::Impl {
                 did_reduce = true;
             } else {
                 struct { int32_t ne00, ne01; uint64_t nb01, stride; } a = {
-                    N_FF, N_EMBD, inkpack::moe_row_bytes((inkpack::MoeDtype) l.dn_q2l_dtype, N_FF),
+                    n_ff, N_EMBD, inkpack::moe_row_bytes((inkpack::MoeDtype) l.dn_q2l_dtype, n_ff),
                     l.dn_pack_stride
                 };
                 [enc setComputePipelineState:pipe_lit(dn_128 ? "ink_moe_dn_q2l128" : "ink_moe_dn_q2l64")];
@@ -2630,7 +2635,7 @@ struct Engine::Impl {
         const bool dn_128 = (l.dn_q2l_dtype == inkpack::DTYPE_Q2L128);
         {
             struct { int32_t ne00, n_ff, T; uint64_t nb01, stride; float beta, lambda; } a = {
-                N_EMBD, N_FF, T, inkpack::moe_row_bytes((inkpack::MoeDtype) l.gu_q2l_dtype, N_EMBD),
+                N_EMBD, n_ff, T, inkpack::moe_row_bytes((inkpack::MoeDtype) l.gu_q2l_dtype, N_EMBD),
                 l.gu_pack_stride, situ_beta, situ_lambda
             };
             [enc setComputePipelineState:pipe_lit(gu_128 ? "ink_moe_gu_situ_batch_q2l128" : "ink_moe_gu_situ_batch_q2l64")];
@@ -2641,12 +2646,12 @@ struct Engine::Impl {
             [enc setBuffer:b_u_mask offset:u_off atIndex:4];
             [enc setBuffer:b_u_count offset:c_off atIndex:5];
             [enc setBuffer:b_h_d offset:0 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((N_FF + 7) / 8, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((n_ff + 7) / 8, 1, max_u) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
         }
         bar();
         {
             struct { int32_t ne00, ne01, T; uint64_t nb01, stride; } a = {
-                N_FF, N_EMBD, T, inkpack::moe_row_bytes((inkpack::MoeDtype) l.dn_q2l_dtype, N_FF),
+                n_ff, N_EMBD, T, inkpack::moe_row_bytes((inkpack::MoeDtype) l.dn_q2l_dtype, n_ff),
                 l.dn_pack_stride
             };
             [enc setComputePipelineState:pipe_lit(dn_128 ? "ink_moe_dn_batch_q2l128" : "ink_moe_dn_batch_q2l64")];
@@ -2750,7 +2755,7 @@ struct Engine::Impl {
             const bool dn_128 = (l.dn_q2l_dtype == inkpack::DTYPE_Q2L128);
             {
                 struct { int32_t ne00, n_ff; uint64_t nb01, stride; float beta, lambda; int32_t n_tiles; } a = {
-                    N_EMBD, N_FF, inkpack::moe_row_bytes((inkpack::MoeDtype) l.gu_q2l_dtype, N_EMBD),
+                    N_EMBD, n_ff, inkpack::moe_row_bytes((inkpack::MoeDtype) l.gu_q2l_dtype, N_EMBD),
                     l.gu_pack_stride, situ_beta, situ_lambda, n_tiles
                 };
                 [enc setComputePipelineState:pipe_lit(gu_128 ? "ink_mm_q2l128_gu_situ" : "ink_mm_q2l64_gu_situ")];
@@ -2760,12 +2765,12 @@ struct Engine::Impl {
                 [enc setBuffer:b_src offset:0 atIndex:3];
                 [enc setBuffer:b_moe_tiles offset:0 atIndex:4];
                 [enc setBuffer:b_h offset:0 atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(N_FF / 32, n_tiles, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(n_ff / 32, n_tiles, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             }
             bar();
             {
                 struct { int32_t ne00, ne01; uint64_t nb01, stride; int32_t n_tiles; } a = {
-                    N_FF, N_EMBD, inkpack::moe_row_bytes((inkpack::MoeDtype) l.dn_q2l_dtype, N_FF),
+                    n_ff, N_EMBD, inkpack::moe_row_bytes((inkpack::MoeDtype) l.dn_q2l_dtype, n_ff),
                     l.dn_pack_stride, n_tiles
                 };
                 [enc setComputePipelineState:pipe_lit(dn_128 ? "ink_mm_q2l128_dn" : "ink_mm_q2l64_dn")];
@@ -4426,7 +4431,7 @@ struct Engine::Impl {
             id<MTLBuffer> dn_b = buf(dn_st * n_ex_test);
             // Populate 8 experts (if is_pack && matching dtype, use real layer 5 weights; else fast synthetic Q2L!)
             bool used_real = false;
-            if (is_pack && L[5].gu_q2l_dtype == dt && L[5].dn_q2l_dtype == dt && L[5].n_experts >= n_ex_test) {
+            if (is_pack && n_ff == N_FF && L[5].gu_q2l_dtype == dt && L[5].dn_q2l_dtype == dt && L[5].n_experts >= n_ex_test) {
                 memcpy(gu_b.contents, (const uint8_t *) moe_bank.contents + L[5].gu_pack_off, gu_st * n_ex_test);
                 memcpy(dn_b.contents, (const uint8_t *) moe_bank.contents + L[5].dn_pack_off, dn_st * n_ex_test);
                 used_real = true;

@@ -362,13 +362,15 @@ static inline void quantize_q2l_block(
         float d = cand_d[ci];
         if (d < 1e-12f) continue;
         float m = (ci == 0) ? wmin : (mean - 1.5f * d);
-        for (int iter = 0; iter < 3; ++iter) {
+        for (int iter = 0; iter < 5; ++iter) {
             const float inv_d = 1.0f / d;
             double s_w = 0.0, s_q = 0.0, s_qq = 0.0, s_x = 0.0, s_qx = 0.0;
+            bool changed = (iter == 0);
             for (int i = 0; i < N; ++i) {
                 int qi = (int) std::lrintf((w[i] - m) * inv_d);
                 if (qi < 0) qi = 0;
                 else if (qi > 3) qi = 3;
+                if (iter > 0 && cur_q[i] != (uint8_t) qi) changed = true;
                 cur_q[i] = (uint8_t) qi;
                 const double wi = imp ? (double) imp[i] : 1.0;
                 const double qd = (double) qi;
@@ -379,6 +381,7 @@ static inline void quantize_q2l_block(
                 s_x  += wi * xd;
                 s_qx += wi * qd * xd;
             }
+            if (!changed) break;
             // Exact weighted 2x2 least squares for (d, m):
             //   [s_qq  s_q] [d] = [s_qx]
             //   [s_q   s_w] [m]   [s_x ]
@@ -392,22 +395,24 @@ static inline void quantize_q2l_block(
                 }
             }
         }
-        // Final assignment + error evaluation
-        const float inv_d = 1.0f / d;
+        // Final FP16-exact assignment + weighted error evaluation
+        const float d16 = fp16_bits_to_f32(f32_to_fp16_bits(d));
+        const float m16 = fp16_bits_to_f32(f32_to_fp16_bits(m));
+        const float inv_d = d16 > 1e-12f ? (1.0f / d16) : 0.0f;
         double err = 0.0;
         for (int i = 0; i < N; ++i) {
-            int qi = (int) std::lrintf((w[i] - m) * inv_d);
+            int qi = inv_d > 0.0f ? (int) std::lrintf((w[i] - m16) * inv_d) : 0;
             if (qi < 0) qi = 0;
             else if (qi > 3) qi = 3;
             cur_q[i] = (uint8_t) qi;
-            const double diff = (double) w[i] - ((double) d * (double) qi + (double) m);
+            const double diff = (double) w[i] - ((double) d16 * (double) qi + (double) m16);
             const double wi = imp ? (double) imp[i] : 1.0;
             err += wi * diff * diff;
         }
         if (err < best_err) {
             best_err = err;
-            best_d   = d;
-            best_m   = m;
+            best_d   = d16;
+            best_m   = m16;
             memcpy(best_q, cur_q, N);
         }
     }
