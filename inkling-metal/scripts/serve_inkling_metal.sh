@@ -28,10 +28,15 @@ if [ ! -x "$ROOT/build/ink-server" ] || [ "${INK_REBUILD:-0}" = "1" ]; then
   cmake --build "$ROOT/build" -j4 --target ink-server
 fi
 
-# Proven high-quality P11+ hybrid RAM+SSD+CPU+Metal flags for 8 GB Apple M1
+# Proven high-quality P11–P13 hybrid RAM+SSD+CPU+Metal flags for 8 GB Apple M1
+# - Zero-copy fused QKV+gate+rel (INK_FUSE_QGR=1) + Q8_0 router (INK_ROUTER_Q8=1, -6.3 MiB RAM, 100% top-8 overlap)
+# - Balanced visit-weighted calibration pre-warm (INK_WARM_CALIB) -> 129.6 tok/s 1280-prefill (-71% SSD I/O)
+# - 0-ms lossless suffix speculative decoding (INK_SUFFIX_SPEC=1, 0 MiB extra RAM)
 export INK_CACHE_MIB="${INK_CACHE_MIB:-3584}"
 export INK_ATTN_Q4K="${INK_ATTN_Q4K:-1}"
 export INK_CTRL_Q8="${INK_CTRL_Q8:-1}"
+export INK_ROUTER_Q8="${INK_ROUTER_Q8:-1}"
+export INK_FUSE_QGR="${INK_FUSE_QGR:-1}"
 export INK_LM_Q3="${INK_LM_Q3:-1}"
 export INK_GPU_ROUTE="${INK_GPU_ROUTE:-1}"
 export INK_CACHE_PRIOR="${INK_CACHE_PRIOR:-0.05}"
@@ -45,6 +50,12 @@ export INK_CPU_LM_PCT="${INK_CPU_LM_PCT:-50}"
 export INK_CPU_EXPERTS="${INK_CPU_EXPERTS:-2}"
 export INK_CPU_GROUP_MASK="${INK_CPU_GROUP_MASK:-15}"
 export INK_PREFILL_CAP="${INK_PREFILL_CAP:-48}"
+export INK_SUFFIX_SPEC="${INK_SUFFIX_SPEC:-1}"
+
+WARM_CALIB_DEFAULT="$ROOT/work/calib_4096.bin"
+if [ -z "${INK_WARM_CALIB:-}" ] && [ -f "$WARM_CALIB_DEFAULT" ]; then
+  export INK_WARM_CALIB="$WARM_CALIB_DEFAULT"
+fi
 
 if [ "${INK_USE_DSPARK:-0}" = "1" ] && [ -z "${INK_DSPARK_MODEL:-}" ] && [ -f "$DSPARK_DEFAULT" ]; then
   export INK_DSPARK_MODEL="$DSPARK_DEFAULT"

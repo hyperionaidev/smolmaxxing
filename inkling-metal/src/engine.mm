@@ -2133,16 +2133,18 @@ struct Engine::Impl {
                 pin_bytes += (size_t) slots[i] * groups[i].stride;
             }
             size_t rem = budget > pin_bytes ? (budget - pin_bytes) : 0;
-            // First give shared (core+edge) groups scratch room so Prelude/Coda never evict pinned Core experts
+            // First guarantee EVERY shared (core+edge) group fair scratch room (>= 36 slots each)
+            // so Prelude/Coda layers in groups 0,1,3,4 NEVER starve or evict pinned Core experts!
+            const int fair_edge = std::max(N_USED * 2, std::min(36, prefill_cap));
             for (size_t i = 0; i < groups.size() && rem > 0; ++i) {
                 if (n_core[i] > 0 && n_edge[i] > 0 && slots[i] < n_layers[i] * N_EXPERT) {
-                    const int want = std::min(N_EXPERT, n_layers[i] * N_EXPERT - slots[i]);
+                    const int want = std::min(fair_edge, n_layers[i] * N_EXPERT - slots[i]);
                     const int add  = std::min(want, (int)(rem / groups[i].stride));
                     slots[i] += add;
                     rem -= (size_t) add * groups[i].stride;
                 }
             }
-            // Distribute remaining budget across Prelude/Coda groups
+            // Distribute remaining budget proportionally across Prelude/Coda groups
             for (int iter = 0; iter < 4 && rem > 0; ++iter) {
                 double esum = 0.0;
                 for (size_t i = 0; i < groups.size(); ++i)
@@ -2362,24 +2364,29 @@ struct Engine::Impl {
             }
             if (cands.empty()) continue;
 
-            // Core experts first (descending score), then Prelude/Coda (descending score)
-            std::sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) {
-                if (a.is_core != b.is_core) return a.is_core > b.is_core;
-                return a.score > b.score;
-            });
+            // In Core-Pin mode, fill all Core experts first; in balanced mode (CORE_PIN=0),
+            // rank by visit-weighted energy (vw = 3x Core vs 1x Edge) so hot Prelude/Coda experts are warmed too!
+            if (core_pin_cache) {
+                std::sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) {
+                    if (a.is_core != b.is_core) return a.is_core > b.is_core;
+                    return a.score > b.score;
+                });
+            } else {
+                std::sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) {
+                    return a.score > b.score;
+                });
+            }
             const int n_take = std::min((int) cands.size(), gr.n_slots);
             cands.resize(n_take);
 
-            // Re-order within [core] and [edge] by (ip, ex) ascending so contiguous expert runs coalesce into large sequential NVMe reads!
-            auto core_end = std::partition_point(cands.begin(), cands.end(), [](const Cand & c) { return c.is_core; });
+            // Partition [core] before [edge] and sort each by (ip, ex) ascending for large sequential NVMe reads!
+            auto core_end = std::stable_partition(cands.begin(), cands.end(), [](const Cand & c) { return c.is_core; });
             auto by_off = [](const Cand & a, const Cand & b) { return a.ip != b.ip ? a.ip < b.ip : a.ex < b.ex; };
             std::sort(cands.begin(), core_end, by_off);
             std::sort(core_end, cands.end(), by_off);
 
             const int n_core_grp = (int)(core_end - cands.begin());
-            const bool use_pin = gr.n_slots >= 2 * N_EXPERT;
-            const int scratch_sz = gr.n_slots >= 3 * N_EXPERT ? 2 * N_EXPERT : N_EXPERT;
-            const int keep = core_pin_cache ? std::min(n_core_grp, gr.n_slots) : (use_pin ? gr.n_slots - scratch_sz : 0);
+            const int keep = core_pin_cache ? std::min(n_core_grp, gr.n_slots) : 0;
             gr.warm_core_fill = std::min(n_core_grp, keep);
             gr.core_fill = gr.warm_core_fill;
 
@@ -2399,8 +2406,9 @@ struct Engine::Impl {
                 const int64_t key = (int64_t) c.ip * N_EXPERT + c.ex;
                 gr.key_of[s] = key;
                 gr.slot_of[key] = s;
-                const float init_sc = (float)(1.0 + 4.0 * (c.score / max_sc));
-                cache_insert(gr, s, c.ip, true, init_sc);
+                const float init_sc = core_pin_cache ? (float)(1.0 + 4.0 * (c.score / max_sc))
+                                                     : (float)(0.25 + 0.50 * (c.score / max_sc));
+                cache_insert(gr, s, c.ip, core_pin_cache, init_sc);
                 const bool cont = (run_n > 0 && c.ip == run_ip && c.ex == run_ex + run_n && s == run_s + run_n);
                 if (!cont) { flush_run(); run_ip = c.ip; run_ex = c.ex; run_s = s; }
                 run_n++;
@@ -2565,15 +2573,17 @@ struct Engine::Impl {
             for (int s = 0; s < gr.n_slots; ++s) gr.lfu_score[s] *= lfu_decay;
         }
     }
-    // picks a slot to (re)fill: respects cache_alg (LRU / Aged-LFU / S3-FIFO), never pinned, prefers no read in flight
+    // picks a slot to (re)fill: respects cache_alg (LRU / Aged-LFU / S3-FIFO), never pinned, protects core_pin_cache [0..core_fill)
     int victim(Group & gr, const std::vector<char> & pinned) {
+        const int prot = (core_pin_cache && gr.core_fill > 0 && gr.core_fill < gr.n_slots) ? gr.core_fill : 0;
+        auto blocked = [&](int s) -> bool { return pinned[s] || s < prot; };
         if (cache_alg == 1) {
             if (gr.slot_of.size() < (size_t) gr.n_slots) {
-                for (int s2 : gr.lru) if (!pinned[s2] && gr.key_of[s2] < 0 && gr.pending[s2].load() == 0) return s2;
+                for (int s2 : gr.lru) if (!blocked(s2) && gr.key_of[s2] < 0 && gr.pending[s2].load() == 0) return s2;
             }
             int best = -1; float best_sc = 1e30f;
             int fb = -1;   float fb_sc = 1e30f;
-            for (int s2 = 0; s2 < gr.n_slots; ++s2) {
+            for (int s2 = prot; s2 < gr.n_slots; ++s2) {
                 if (pinned[s2] || gr.pending[s2].load() != 0) continue;
                 const float sc = gr.lfu_score[s2];
                 if (sc < fb_sc) { fb_sc = sc; fb = s2; }
@@ -2583,13 +2593,13 @@ struct Engine::Impl {
             if (fb >= 0) return fb;
         } else if (cache_alg == 2) {
             if (gr.slot_of.size() < (size_t) gr.n_slots) {
-                for (int s2 : gr.q_small) if (!pinned[s2] && gr.key_of[s2] < 0 && gr.pending[s2].load() == 0) return s2;
+                for (int s2 : gr.q_small) if (!blocked(s2) && gr.key_of[s2] < 0 && gr.pending[s2].load() == 0) return s2;
             }
-            const int small_target = std::max(N_USED * 2, gr.n_slots / 6);
+            const int small_target = std::max(N_USED * 2, (gr.n_slots - prot) / 6);
             size_t small_lim = gr.q_small.size();
             while ((int) gr.q_small.size() > small_target && small_lim-- > 0) {
                 const int s = gr.q_small.front();
-                if (pinned[s] || gr.pending[s].load() != 0) {
+                if (blocked(s) || gr.pending[s].load() != 0) {
                     gr.q_small.splice(gr.q_small.end(), gr.q_small, gr.q_pos[s]);
                     continue;
                 }
@@ -2605,7 +2615,7 @@ struct Engine::Impl {
             size_t main_lim = gr.q_main.size() * 7;
             while (!gr.q_main.empty() && main_lim-- > 0) {
                 const int s = gr.q_main.front();
-                if (pinned[s] || gr.pending[s].load() != 0) {
+                if (blocked(s) || gr.pending[s].load() != 0) {
                     gr.q_main.splice(gr.q_main.end(), gr.q_main, gr.q_pos[s]);
                     continue;
                 }
@@ -2616,8 +2626,10 @@ struct Engine::Impl {
                     return s;
                 }
             }
-            for (int s2 : gr.q_small) if (!pinned[s2] && gr.pending[s2].load() == 0) return s2;
+            for (int s2 : gr.q_small) if (!blocked(s2) && gr.pending[s2].load() == 0) return s2;
         }
+        for (int s2 : gr.lru) if (!blocked(s2) && gr.pending[s2].load() == 0) return s2;
+        for (int s2 : gr.lru) if (!blocked(s2)) { io.wait(&gr.pending[s2]); return s2; }
         for (int s2 : gr.lru) if (!pinned[s2] && gr.pending[s2].load() == 0) return s2;
         for (int s2 : gr.lru) if (!pinned[s2]) { io.wait(&gr.pending[s2]); return s2; }
         abort();
@@ -2840,14 +2852,28 @@ struct Engine::Impl {
                     if (gr.core_fill < keep) {
                         slot = gr.core_fill++;
                     } else {
-                        while (pinned[keep + (s % scratch_sz)]) ++s;
-                        slot = keep + (s % scratch_sz);
-                        ++s;
+                        int tries = 0;
+                        while (pinned[keep + (s % scratch_sz)] && tries < scratch_sz) { ++s; ++tries; }
+                        if (tries < scratch_sz) {
+                            slot = keep + (s % scratch_sz);
+                            ++s;
+                        } else {
+                            int t2 = 0;
+                            while (pinned[t2 % gr.n_slots] && t2 < gr.n_slots) ++t2;
+                            slot = t2 % gr.n_slots;
+                        }
                     }
                 } else {
-                    while (pinned[keep + (s % scratch_sz)]) ++s;
-                    slot = keep + (s % scratch_sz);
-                    ++s;
+                    int tries = 0;
+                    while (pinned[keep + (s % scratch_sz)] && tries < scratch_sz) { ++s; ++tries; }
+                    if (tries < scratch_sz) {
+                        slot = keep + (s % scratch_sz);
+                        ++s;
+                    } else {
+                        int t2 = 0;
+                        while (pinned[t2 % gr.n_slots] && t2 < gr.n_slots) ++t2;
+                        slot = t2 % gr.n_slots;
+                    }
                 }
             } else {
                 while (pinned[s % gr.n_slots]) ++s;
@@ -4450,11 +4476,131 @@ struct Engine::Impl {
         std::vector<int> top(T * N_USED);
         std::vector<float> wts(T * N_USED);
         std::vector<char> allowed;
+        auto top_k_scan = [](const float * sel, int k, int * out) {
+            float bv[N_USED];
+            for (int i = 0; i < k; ++i) { bv[i] = -1e38f; out[i] = 0; }
+            for (int x = 0; x < N_EXPERT; ++x) {
+                const float v = sel[x];
+                if (v > bv[k - 1]) {
+                    int pos = k - 1;
+                    while (pos > 0 && v > bv[pos - 1]) {
+                        bv[pos] = bv[pos - 1];
+                        out[pos] = out[pos - 1];
+                        --pos;
+                    }
+                    bv[pos] = v;
+                    out[pos] = x;
+                }
+            }
+        };
+        if (T > 1 && !cal_mode) {
+            const float * router_all = (const float *) b_router.contents;
+            std::vector<float> all_prob((size_t) T * N_EXPERT);
+            const int n_chunks = (T >= 64) ? 4 : 1;
+            const int chunk_sz = (T + n_chunks - 1) / n_chunks;
+            const bool need_cap = (prefill_cap < N_EXPERT);
+            float pop_chunks[4][N_EXPERT] = {};
+            float * pop_base = &pop_chunks[0][0];
+            float * prob_mut = all_prob.data();
+            const bool reuse_pass0 = (!warmed_cache || il >= N_PHYS);
+            if (need_cap) {
+                dispatch_apply((size_t) n_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+                    const int t0 = (int) c * chunk_sz;
+                    const int t1 = std::min(T, t0 + chunk_sz);
+                    float * lpop = pop_base + c * N_EXPERT;
+                    for (int t = t0; t < t1; ++t) {
+                        const float * lg = router_all + (size_t) t * N_EXPERT;
+                        float * pr = prob_mut + (size_t) t * N_EXPERT;
+                        float sel[N_EXPERT];
+                        for (int x = 0; x < N_EXPERT; ++x) {
+                            const float p = 1.0f / (1.0f + expf(-lg[x]));
+                            pr[x] = p;
+                            sel[x] = p + (bias ? bias[x] : 0.0f);
+                        }
+                        int ord[N_USED];
+                        top_k_scan(sel, topk, ord);
+                        for (int k = 0; k < topk; ++k) lpop[ord[k]] += pr[ord[k]];
+                    }
+                });
+                float pop[N_EXPERT] = {};
+                for (int x = 0; x < N_EXPERT; ++x) {
+                    float s = 0.0f;
+                    for (int c = 0; c < n_chunks; ++c) s += pop_chunks[c][x];
+                    auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + x);
+                    if (reuse_pass0 && it != gr.slot_of.end() && gr.pending[it->second].load() == 0) s += 1000.0f;
+                    pop[x] = s;
+                }
+                int eord[N_EXPERT]; for (int x = 0; x < N_EXPERT; ++x) eord[x] = x;
+                std::partial_sort(eord, eord + prefill_cap, eord + N_EXPERT, [&](int a, int b) { return pop[a] > pop[b]; });
+                allowed.assign(N_EXPERT, 0);
+                for (int i = 0; i < prefill_cap; ++i) allowed[eord[i]] = 1;
+            }
+            int eff_topk = topk, eff_min_k = min_k;
+            float eff_tau = 0.0f, eff_tp = 0.0f;
+            if (prefill_topk == 0) route_params(il, ip, eff_topk, eff_tau, eff_tp, eff_min_k);
+            const float tp_val = fabsf(eff_tp);
+            const char * allow_ptr = allowed.empty() ? nullptr : allowed.data();
+            const uint8_t * emask_ptr = emap_mask.empty() ? nullptr : (emap_mask.data() + (size_t) ip * N_EXPERT);
+            const float * dn_sc = e.dn_scale.data();
+            const float ws_mul = w_scale;
+            const int pf_topk_val = prefill_topk;
+            const int base_tk = pf_topk_val > 0 ? pf_topk_val : topk;
+            int * top_ptr = top.data();
+            float * wts_ptr = wts.data();
+            const float * prob_base = all_prob.data();
+            dispatch_apply((size_t) n_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+                const int t0 = (int) c * chunk_sz;
+                const int t1 = std::min(T, t0 + chunk_sz);
+                for (int t = t0; t < t1; ++t) {
+                    const float * lg = router_all + (size_t) t * N_EXPERT;
+                    float pr_local[N_EXPERT];
+                    const float * prob = need_cap ? (prob_base + (size_t) t * N_EXPERT) : pr_local;
+                    float sel[N_EXPERT];
+                    for (int x = 0; x < N_EXPERT; ++x) {
+                        const float p = need_cap ? prob[x] : (pr_local[x] = 1.0f / (1.0f + expf(-lg[x])));
+                        const bool masked = (allow_ptr && !allow_ptr[x]) || (emask_ptr && !emask_ptr[x]);
+                        sel[x] = masked ? -1e30f : (p + (bias ? bias[x] : 0.0f));
+                    }
+                    int order[N_USED];
+                    top_k_scan(sel, N_USED, order);
+                    int tk = base_tk;
+                    if (pf_topk_val == 0) {
+                        if (tp_val > 0.0f && tp_val < 1.0f) {
+                            std::sort(order, order + eff_topk, [&](int a, int b) { return prob[a] > prob[b]; });
+                            float psum = 0;
+                            for (int k = 0; k < eff_topk; ++k) psum += prob[order[k]];
+                            const float goal = tp_val * psum;
+                            float cum = 0; int kept = 0;
+                            const int mk = std::min(eff_min_k, eff_topk);
+                            for (int k = 0; k < eff_topk; ++k) {
+                                cum += prob[order[k]]; kept = k + 1;
+                                if (kept >= mk && cum >= goal) break;
+                            }
+                            tk = kept;
+                        } else if (eff_tau > 0.0f) {
+                            float psum = 0;
+                            for (int k = 0; k < eff_topk; ++k) psum += prob[order[k]];
+                            const float thresh = eff_tau * psum;
+                            int kept = 0;
+                            for (int k = 0; k < eff_topk; ++k) if (k < eff_min_k || prob[order[k]] >= thresh) order[kept++] = order[k];
+                            tk = kept;
+                        }
+                    }
+                    float ws = 0;
+                    for (int k = 0; k < tk; ++k) ws += prob[order[k]];
+                    const float inv_ws = ws_mul / (ws + 1e-20f);
+                    for (int k = 0; k < N_USED; ++k) {
+                        top_ptr[t * N_USED + k] = k < tk ? order[k] : -1;
+                        wts_ptr[t * N_USED + k] = k < tk ? prob[order[k]] * inv_ws * dn_sc[order[k]] : 0.0f;
+                    }
+                }
+            });
+        } else {
         if (T > 1 && prefill_cap < N_EXPERT) {
             float pop[N_EXPERT] = {};
             for (int x = 0; x < N_EXPERT; ++x) {
                 auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + x);
-                if ((!warmed_cache || il >= N_PHYS) && it != gr.slot_of.end() && gr.pending[it->second].load() == 0) pop[x] += 1000.0f; // reuse prompt's Pass-0 experts across loop passes without biasing Pass 0!
+                if ((!warmed_cache || il >= N_PHYS) && it != gr.slot_of.end() && gr.pending[it->second].load() == 0) pop[x] += 1000.0f;
             }
             for (int t = 0; t < T; ++t) {
                 const float * lg = (const float *) b_router.contents + (size_t) t * N_EXPERT;
@@ -4536,6 +4682,7 @@ struct Engine::Impl {
                 top[t * N_USED + k] = k < tk ? order[k] : -1;
                 wts[t * N_USED + k] = k < tk ? prob[order[k]] / (ws + 1e-20f) * w_scale * e.dn_scale[order[k]] : 0.0f;
             }
+        }
         }
         // Seed Markov next-token transition table during prefill when INK_COACT_PF > 0 (zero GPU cost, <0.05 ms CPU)
         if (coact_pf > 0 && T > 1) {
@@ -4687,11 +4834,14 @@ struct Engine::Impl {
             // experts in chunks: pipeline SSD reads with GPU mm() inside the same layer when >= 24 experts miss!
             int n_miss = 0;
             for (int x : uniq) if (!gr.slot_of.count((int64_t) ip * N_EXPERT + x)) n_miss++;
+            const bool edge_pinned = core_pin_cache && !(ip >= CORE_START && ip < CORE_END) &&
+                                     gr.warm_core_fill > 0 && gr.warm_core_fill < gr.n_slots;
+            const int avail_slots = edge_pinned ? (gr.n_slots - gr.warm_core_fill) : gr.n_slots;
             const int pf_chunk = getenv("INK_PF_CHUNK") ? std::max(8, atoi(getenv("INK_PF_CHUNK"))) : 16;
-            const bool do_pipe = (T >= 128 && seq_prefill && !prof && !dump && !calib && uniq.size() <= (size_t) gr.n_slots && n_miss >= 24);
-            const int cap = do_pipe ? pf_chunk : gr.n_slots;
+            const bool do_pipe = (T >= 128 && seq_prefill && !prof && !dump && !calib && uniq.size() <= (size_t) avail_slots && n_miss >= 24);
+            const int cap = do_pipe ? std::min(pf_chunk, avail_slots) : avail_slots;
             std::vector<int> layer_pins;
-            if (do_pipe || uniq.size() <= (size_t) gr.n_slots) layer_pins.reserve(uniq.size());
+            if (do_pipe || uniq.size() <= (size_t) avail_slots) layer_pins.reserve(uniq.size());
             struct Tile { int32_t ex, r0, ne, pad; };
             Tile * all_tiles = (Tile *) b_moe_tiles.contents;
             int tile_cursor = 0;

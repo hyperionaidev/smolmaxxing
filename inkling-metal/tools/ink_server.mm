@@ -966,6 +966,18 @@ static bool parse_chat_request(const std::string & body, const ServerConfig & cf
     try {
         common_json cj = common_json::parse(body);
         if (cj.is_object() && cj.contains("messages") && cj.at("messages").is_array()) {
+            // Sanitize non-text multimodal parts (e.g., inline matplotlib image_url returned by MCP tools)
+            // because ink-server is text-only and avoids emitting unused vision placeholder tokens.
+            for (auto & msg : cj.at("messages")) {
+                if (!msg.is_object() || !msg.contains("content") || !msg.at("content").is_array()) continue;
+                for (auto & part : msg.at("content")) {
+                    if (!part.is_object() || !part.contains("type") || !part.at("type").is_string()) continue;
+                    const std::string pt = part.at("type").get<std::string>();
+                    if (pt == "image_url" || pt == "image" || pt == "input_image") {
+                        part = common_json::object({{"type", "text"}, {"text", "[Image rendered inline in UI]"}});
+                    }
+                }
+            }
             req.oai_messages = common_chat_msgs_parse_oaicompat(cj.at("messages"));
             if (cj.contains("tools") && cj.at("tools").is_array() && !cj.at("tools").empty()) {
                 req.oai_tools = common_chat_tools_parse_oaicompat(cj.at("tools"));
@@ -1389,24 +1401,25 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             return true;
         };
 
-        // History + bigram index for suffix + DSpark speculative decoding when INK_DSPARK_MODEL is set
-        const bool use_dspark  = st.eng.has_dspark();
-        const bool dspark_only = getenv("INK_DSPARK_ONLY") && atoi(getenv("INK_DSPARK_ONLY")) != 0;
-        const int  max_draft   = getenv("INK_DRAFT_K") ? std::min(7, std::max(1, atoi(getenv("INK_DRAFT_K")))) : 4;
+        // History + bigram index for 0-ms lossless suffix speculative decoding (default ON) + optional DSpark
+        const bool use_dspark      = st.eng.has_dspark();
+        const bool dspark_only     = getenv("INK_DSPARK_ONLY") && atoi(getenv("INK_DSPARK_ONLY")) != 0;
+        const bool use_suffix_spec = !dspark_only && (!getenv("INK_SUFFIX_SPEC") || atoi(getenv("INK_SUFFIX_SPEC")) != 0);
+        const int  max_draft       = getenv("INK_DRAFT_K") ? std::min(7, std::max(1, atoi(getenv("INK_DRAFT_K")))) : 4;
 
         std::vector<int32_t> hist = prompt_tokens;
         auto bg_key = [](int32_t a, int32_t b) -> uint64_t {
             return ((uint64_t)(uint32_t) a << 32) | (uint32_t) b;
         };
         std::unordered_map<uint64_t, std::vector<int>> bg_idx;
-        if (use_dspark && !dspark_only) {
+        if (use_suffix_spec) {
             bg_idx.reserve(hist.size() * 2 + 256);
             for (int i = 1; i < (int) hist.size(); ++i) {
                 bg_idx[bg_key(hist[i - 1], hist[i])].push_back(i);
             }
         }
         auto push_hist = [&](int32_t tok) {
-            if (use_dspark && !dspark_only && !hist.empty()) {
+            if (use_suffix_spec && !hist.empty()) {
                 bg_idx[bg_key(hist.back(), tok)].push_back((int) hist.size());
             }
             hist.push_back(tok);
@@ -1558,10 +1571,10 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
             std::vector<int32_t> draft;
             const int k_want = std::min({max_draft, 7, kv_rem - 1, rem_toks - 1});
-            if (use_dspark && k_want >= 1) {
-                // 1. Check strong suffix match (L >= 4) unless INK_DSPARK_ONLY=1
+            if ((use_suffix_spec || use_dspark) && k_want >= 1) {
+                // 1. Check strong 0-ms suffix match (L >= 4, 100% lossless via exact verify_draft_token)
                 const int H = (int) hist.size();
-                if (!dspark_only && H >= 5) {
+                if (use_suffix_spec && H >= 5) {
                     auto it = bg_idx.find(bg_key(hist[H - 2], hist[H - 1]));
                     if (it != bg_idx.end()) {
                         const auto & occ = it->second;
@@ -1579,8 +1592,8 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                         }
                     }
                 }
-                // 2. Otherwise draft with DSpark
-                if (draft.empty()) {
+                // 2. Otherwise draft with DSpark when loaded
+                if (draft.empty() && use_dspark) {
                     int32_t ds_buf[8];
                     const int got = st.eng.dspark_draft(cur, k_want, ds_buf);
                     for (int k = 0; k < got; ++k) draft.push_back(ds_buf[k]);
@@ -1634,7 +1647,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
                 // Keep batch[0..acc] in KV/conv cache and DSpark cache; keep cached_tokens exact
                 st.eng.rollback(acc + 1);
-                st.eng.dspark_commit(acc + 1);
+                if (use_dspark) st.eng.dspark_commit(acc + 1);
                 for (int i = 0; i <= acc; ++i) st.cached_tokens.push_back(batch[i]);
 
                 if (stop_now) {
