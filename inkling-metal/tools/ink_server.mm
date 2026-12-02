@@ -1008,6 +1008,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
     // Build common_chat_session (parses native Inkling <|content_thinking|>, <|content_text|>,
     // and <|content_invoke_tool_json|> tool calls via llama.cpp's parsers/inkling.cpp!)
     bool use_chat_session = false;
+    bool prefilled_nothink = false;
     common_chat_session chat_session;
     std::string prompt_text;
     if (st.chat_tmpls) {
@@ -1048,6 +1049,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                     prompt_text.find("<|message_user|>") != std::string::npos) {
                     const std::string prefill_hdr = "<|message_model|><|content_text|>";
                     prompt_text += prefill_hdr;
+                    prefilled_nothink = true;
                 }
             }
         } catch (const std::exception & e) {
@@ -1271,9 +1273,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         std::vector<int32_t> gen_toks;
         gen_toks.reserve((size_t) std::min(max_new, 4096));
         std::string raw_gen_tail;
-        const bool prefilled_nothink = use_chat_session && !req.enable_thinking && req.oai_tools.empty() &&
-                                       prompt_text.size() >= 32 &&
-                                       prompt_text.compare(prompt_text.size() - 32, 32, "<|message_model|><|content_text|>") == 0;
+        std::string raw_gen_full;
         bool forced_text_mode = prefilled_nothink;
         const char * forced_text_reason = nullptr;
         int effort_think_cap = 1536;
@@ -1348,6 +1348,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                     return false;
                 }
                 if (!piece_sp.empty()) {
+                    if (raw_gen_full.size() < 65536) raw_gen_full += piece_sp;
                     raw_gen_tail += piece_sp;
                     if (raw_gen_tail.size() > 256) {
                         raw_gen_tail.erase(0, raw_gen_tail.size() - 128);
@@ -1473,13 +1474,76 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             return true;
         };
 
+        auto try_extract_fallback_tool_calls = [&]() -> bool {
+            if (!chat_msg.tool_calls.empty() || req.oai_tools.empty()) return false;
+            const std::string marker = "<|content_invoke_tool_json|>";
+            const std::string end_mk = "<|end_message|>";
+            const std::string hdr_mk = "<|message_model|>";
+            size_t pos = 0;
+            bool found = false;
+            while ((pos = raw_gen_full.find(marker, pos)) != std::string::npos) {
+                std::string prefix_name;
+                size_t hdr = raw_gen_full.rfind(hdr_mk, pos);
+                if (hdr != std::string::npos) {
+                    prefix_name = trim_ascii(raw_gen_full.substr(hdr + hdr_mk.size(), pos - (hdr + hdr_mk.size())));
+                }
+                size_t body_start = pos + marker.size();
+                size_t body_end = raw_gen_full.find(end_mk, body_start);
+                std::string json_str = trim_ascii(raw_gen_full.substr(body_start,
+                    body_end == std::string::npos ? std::string::npos : (body_end - body_start)));
+                pos = (body_end == std::string::npos) ? raw_gen_full.size() : (body_end + end_mk.size());
+                if (json_str.empty()) continue;
+                try {
+                    common_json cj = common_json::parse(json_str);
+                    if (!cj.is_object()) continue;
+                    std::string tname = prefix_name;
+                    if (cj.contains("name") && cj.at("name").is_string() && !cj.at("name").get<std::string>().empty()) {
+                        tname = cj.at("name").get<std::string>();
+                    }
+                    std::string targs;
+                    if (cj.contains("args")) {
+                        targs = cj.at("args").is_string() ? cj.at("args").get<std::string>() : cj.at("args").dump();
+                    } else if (cj.contains("arguments")) {
+                        targs = cj.at("arguments").is_string() ? cj.at("arguments").get<std::string>() : cj.at("arguments").dump();
+                    } else {
+                        targs = cj.dump();
+                    }
+                    if (tname.empty() && req.oai_tools.size() == 1) {
+                        tname = req.oai_tools[0].name;
+                    }
+                    if (!tname.empty()) {
+                        common_chat_tool_call tc;
+                        tc.id = gen_tc_id();
+                        tc.name = tname;
+                        tc.arguments = targs;
+                        size_t idx = chat_msg.tool_calls.size();
+                        chat_msg.tool_calls.push_back(tc);
+                        if (req.stream && client_alive) {
+                            send_sse_chunk(build_tool_call_delta_json(idx, tc, true), nullptr);
+                            sent_tc_names.insert(idx);
+                        }
+                        found = true;
+                    }
+                } catch (...) {
+                    // ignore unparseable tool JSON
+                }
+            }
+            if (found) finish_reason = "tool_calls";
+            return found;
+        };
+
         auto maybe_recover_eog_after_think = [&]() {
             if (keep_going || !client_alive || !use_chat_session || forced_text_mode || finish_reason != "stop") return;
             if (!chat_session_finished) {
                 feed_chat_session(common_chat_input{}, false);
                 chat_session_finished = true;
             }
+            if (try_extract_fallback_tool_calls()) {
+                return;
+            }
             if (!chat_msg.reasoning_content.empty() && chat_msg.content.empty() && chat_msg.tool_calls.empty()) {
+                std::string tail_dbg = raw_gen_full.size() > 240 ? raw_gen_full.substr(raw_gen_full.size() - 240) : raw_gen_full;
+                fprintf(stderr, "[ink-server] eog_after_think raw_tail=%s\n", json_escape(tail_dbg).c_str());
                 force_transition_to_text(false, "eog_after_think");
             }
         };
