@@ -252,7 +252,7 @@ struct Engine::Impl {
     bool use_mm_q4k_bn64 =  getenv("INK_MM_Q4K_BN64")  && atoi(getenv("INK_MM_Q4K_BN64"))  != 0;
     bool gguf_grouped_pf =  getenv("INK_MM_MOE")
                          ? (atoi(getenv("INK_MM_MOE")) != 0)
-                         : (!getenv("INK_GGUF_GROUPED_PF") || atoi(getenv("INK_GGUF_GROUPED_PF")) != 0);
+                         : (getenv("INK_GGUF_GROUPED_PF") && atoi(getenv("INK_GGUF_GROUPED_PF")) != 0);
     bool core_pin_cache  =  getenv("INK_CORE_PIN")     && atoi(getenv("INK_CORE_PIN"))     != 0;
     bool early_commit    =  getenv("INK_EARLY_COMMIT") && atoi(getenv("INK_EARLY_COMMIT")) != 0;
     bool warmed_cache    = false;

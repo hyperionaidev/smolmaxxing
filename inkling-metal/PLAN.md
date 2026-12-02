@@ -155,3 +155,32 @@ Changes in `kernels/inkling.metal` and `src/engine.mm`:
   - **92.7% Top-1 Full Top-8 (no pruning):** `pqual` **`92.7%` top-1**, `ppl 3.724`, **`KL 0.0509`** | **`17.27 tok/s`** cold `pqual` (`16.00` 447-bench, **+30.7% faster & +2.6% top-1** vs P10 top-8!).
   - **90.6% Top-1 Balanced (`TOP_P=0.85 RES_TOP_P=1`):** `pqual` **`90.6%` top-1**, **`ppl 3.636`** (beats golden), `KL 0.0645` | **`18.39 tok/s`** cold `pqual` (**`18.5 tok/s`** warm `T=1`, **`17.94`** 447-bench, **`18.35`** prose `spec`, **`16.35`** 1280-bench) | **`107.1 tok/s`** 1280-tok prefill (`64.4` 447-tok).
   - **90.1% Top-1 High-Speed (`TOP_P=0.82 RES_TOP_P=1`):** `pqual` **`90.1%` top-1** | **`18.79 tok/s`** cold `pqual` (**`18.36`** 447-bench, **`16.64`** 1280-bench) | **`110.7 tok/s`** 1280-tok prefill (`65.1` 447-tok).
+
+## P12 — Core-Pinned Hybrid RAM+SSD (`130.9 tok/s` Prefill), Native Metal `DSpark` (`4.00 tok/step`), `SHRT R=96`, `.inkpack` Physics Audit & Live `ink-server` + LibreChat (2026-12-02)
+- **Round 1–2 `.inkpack` v1 & Binary-Search Physics Proof (Static Pruning Wall)**:
+  - Built zero-copy `.inkpack` v1 container (`src/inkpack.h`, `src/inkpack_spec.h`, `src/calib_data.h`, `tools/ink_repack.mm`, `tools/ink_tok.cpp`), calibration collector (`calib`), zero-LUT `Q2L64`/`Q2L128` kernels, and 4-layer MoE accuracy verifier (`verify-moe`).
+  - **Binary-search `pqual` on exact unmodified GGUF** (zero quant error, golden `ppl 3.714`) isolated static expert pruning as a hard quality wall on Inkling-2-Mini:
+    | Budget (kept / 3,072 experts) | `ppl` | Top-1 Agree | Mean KL |
+    |---|---:|---:|---:|
+    | **3,072 / 3,072 (100%, P11 baseline)** | **`3.683`** | **`92.7–94.2%`** | **`~0.03–0.06`** |
+    | **2,304 / 3,072 (75.0%)** | `5.581` | `75.9%` | `0.3846` |
+    | **1,920 / 3,072 (62.5%)** | `6.854` | `70.2%` | `0.6256` |
+    | **1,480 / 3,072 (48.2%)** | `9.117` | `60.2%` | `0.8737` |
+    | **1,480 + `Q2L128/Q2L64` (`.inkpack v2`)** | `11.587` | `58.6%` | `1.0006` |
+  - `verify-moe` on `L00, L05, L07, L09` confirmed router (`100.0%` top-8 overlap, `0.41–0.63%` rel RMSE) and `Q2_0` `dn_only` (`0.02%`) are bug-free, while uniform 2-bit `Q2L` re-quant on `IQ1_S`/`IQ2_XXS` `gate_up` adds `33–38%` per-layer MoE L2 error through `situ(beta=4.0)`.
+  - **Conclusion**: Inkling-2-Mini's 128-expert pool shifts dynamically across prompts; keeping **all 3,072 lossless experts** via RAM+SSD tiering beats permanent static deletion. Also added `pack-contig` in `tools/ink_repack.mm` (all 3,072 lossless experts laid out contiguously as `[gu_e | dn_e]` sorted by calibration rank).
+- **Round 3A–3C Core-Pinned Hybrid RAM+SSD Engine (`130.9 tok/s` Prefill & `20.58–22.24 tok/s` Decode)**:
+  - **Core-Pinned RAM + Prelude/Coda SSD Tiering (`INK_CORE_PIN=1` + `INK_WARM_CALIB=calib_4096.bin`)**: all 12 Core layers (`L06..17`, `1,536/1,536` experts = `3.10 GiB` = 36/48 visits) stay **100% RAM-resident (0 Core SSD I/O ever)** while Prelude (`L00..05`) + Coda (`L18..23`) share `~480 MiB` dynamic RAM + offset-sorted async SSD prefetch.
+  - **Zero-copy in-RAM fused `attn_qgr` (`INK_FUSE_QGR=1`) + `Q8_0` router (`INK_ROUTER_Q8=1`)**: cuts `qkv+gate+rel` launches 3–5 → 1 and saves `-40 MiB/tok` decode router bandwidth at `100.0%` top-8 overlap.
+  - **1280-tok prefill (`CAP=48`, 0 pruned experts)**: jumped from `109.2` → **`130.9 tok/s`** (**`+21.6 tok/s`**, **16.4×** vs patched `llama.cpp`), cutting 1280-tok SSD reads in half (**`2,335 → 1,090 MiB`**).
+  - **48-visit `VCFG` (`tools/ink_vcfg_gen.cpp`, `vcfg_qual`/`vcfg_mild`/`vcfg_fast`)**: reached **`20.58 tok/s`** 1280-ctx decode and **`22.24 tok/s`** cold `pqual` (`vcfg_fast`).
+  - **Kernel hygiene**: gated `INK_MM_MOE=0` (keeps `130.9 tok/s` zero-spill `ggml` prefill default while keeping `BN=32` grouped Metal MoE opt-in), `INK_MM_Q4K_BN64=0` (avoiding `BN=64` register-spill regression), and `INK_EARLY_COMMIT=0` (1 CB/tok, no `IOPool` driver-gap spikes).
+  - **48-visit M1 GPU prefill floor**: measured **`6.32 s` (`202 tok/s`)** pure GPU compute floor for 1280-tok 48-visit prefill on base M1 (2.6 TFLOPS).
+- **Native Metal `DSpark [4,22,40,47]` + `SHRT R=96` (`tools/ink_spec_fit.cpp`)**:
+  - **Native Metal `DSpark`** (`dspark-Inkling-2-Mini-Q8_0.gguf`, 3-layer DFlash block drafter conditioned on target loop taps `[4,22,40,47]`): wired int4 `markov_w1` (`24.8 MiB` RAM + hot-16384 BF16, eliminating cold-token SSD page faults), 4-P-core pre-split `joint_proj`, deferred fused `encode_dspark_inject`, verified bit-exact in `DSpark selftest`, reaching **`4.00 tok/step`** pure-prose acceptance (**`59.4%`** @ `K=5`, 100% lossless vs target).
+  - **`SHRT R=96` 2-stage SVD/HYB LM-head (`ink-spec-fit`)**: **`0.49 ms` (`12.5×`)** at `T=1` and **`1.17 ms` (`19.2×`)** at `T=4`, verified 100% bit-exact in 4-stage Metal `selftest` (`KL=0.00000` on shortlist). Because rank-96 tail spikes hurt raw target `pqual`, added `INK_SHRT_TAIL_DAMP=4.0` and `INK_SHRT_DRAFT_ONLY=1` (exact 50/50 CPU+GPU `Q3_K` target + fast lossless `SHRT` inside `DSpark` drafting).
+- **Live OpenAI-Compatible Server (`tools/ink_server.mm` + `scripts/serve_inkling_metal.sh`)**:
+  - Built zero-dependency POSIX-socket HTTP/1.1 server (`GET /health`, `GET /v1/models`, `OPTIONS` CORS, `POST /v1/chat/completions`) linking `inkling` + `libllama`/`llama-common`.
+  - Features: native GGUF Jinja2 chat template (`common_chat_templates_init/apply` + `llama_chat_apply_template` + ChatML fallback), strict multi-turn **prefix KV-cache reuse** (`eng.reset()` only on mismatch), `TCP_NODELAY` SSE streaming + `stream_options.include_usage`, multi-byte UTF-8 + stop-string buffering, chunked request body decoding, non-blocking `/health` & `/v1/models`, and automatic lossless `DSpark` speculative decoding for both greedy and `temperature > 0` when `INK_DSPARK_MODEL` is set.
+  - Built cleanly on first try on M1, launched live on `:8080/v1` (`inkling-2-mini`), and verified end-to-end from inside the **LibreChat** container.
+- **Next (P13 motivation)**: With Core-pinned Hybrid (`130.9 tok/s` prefill), 8-core CPU+GPU heterogeneous decode (`17.3–22.2 tok/s`), and live `ink-server` + LibreChat shipped cleanly on `main`, breaking past the static-pruning wall (`3,072 → 2,304 = 75.9%` top-1) and the 48-visit M1 GPU floor (`6.32 s = 202 tok/s`) motivates **P13**: lightweight distillation / LoRA recovery for expert-compressed or reduced-loop checkpoints.
