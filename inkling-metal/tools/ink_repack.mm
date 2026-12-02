@@ -342,6 +342,30 @@ static int cmd_inspect(int argc, char ** argv) {
         const double rat = cal.visit_in_norm[il] > 0.0 ? cal.visit_moe_norm[il] / cal.visit_in_norm[il] : 0.0;
         printf("  v%02d:%.3f%s", il, rat, ((il + 1) % 8 == 0) ? "\n" : "");
     }
+    // Check average per-expert hidden-neuron activation energy concentration (N_FF=1152 -> 1024/896/768)
+    double h_top1024 = 0.0, h_top896 = 0.0, h_top768 = 0.0;
+    int h_cnt = 0;
+    for (int ip = 0; ip < ink::CalibData::NP; ++ip) {
+        for (int e : plans[ip].surv_orig) {
+            const float * eh = &cal.exp_h_sq[((size_t) ip * 128 + e) * 1152];
+            std::vector<float> v(eh, eh + 1152);
+            double tot = 0.0; for (float x : v) tot += x;
+            if (tot <= 1e-12) continue;
+            std::sort(v.rbegin(), v.rend());
+            double s = 0.0;
+            for (int i = 0; i < 1152; ++i) {
+                s += v[i];
+                if (i == 767)  h_top768  += s / tot;
+                if (i == 895)  h_top896  += s / tot;
+                if (i == 1023) h_top1024 += s / tot;
+            }
+            h_cnt++;
+        }
+    }
+    if (h_cnt > 0) {
+        printf("\nSurviving experts hidden-neuron energy (h^2, avg over %d experts): top-1024=%.2f%%, top-896=%.2f%%, top-768=%.2f%%\n",
+               h_cnt, 100.0 * h_top1024 / h_cnt, 100.0 * h_top896 / h_cnt, 100.0 * h_top768 / h_cnt);
+    }
     return 0;
 }
 
@@ -514,7 +538,8 @@ static int cmd_pack(int argc, char ** argv) {
             "  --fixed-ne PRE CORE CODA (override greedy allocation)\n"
             "  --gu-dtype q2l64|q2l128|mixed  (default q2l128)\n"
             "  --dn-dtype q2l64|q2l128|mixed  (default q2l64)\n"
-            "  --awq-alpha F            (default 0.50; 0 disables AWQ)\n"
+            "  --n-ff N                 (default 1152; multiple of 128 e.g. 1024/896 for per-expert neuron pruning)\n"
+            "  --awq-alpha F|auto       (default 0.50; 0 disables AWQ; auto grid-searches optimal alpha per layer)\n"
             "  --attn-dtype q4_k|q4_0   (default q4_k)\n"
             "  --core-attn-dtype q4_k|q3_k|q4_0 (default q4_k)\n"
             "  --router-dtype q8_0|f16  (default q8_0)\n"
@@ -535,6 +560,8 @@ static int cmd_pack(int argc, char ** argv) {
     std::string router_dt_str = "q8_0";
     std::string lm_dt_str = "q3_k";
     float awq_alpha = 0.50f;
+    bool awq_auto = false;
+    int target_n_ff = 1152;
     bool fuse_qgr = true;
     int n_threads = 4;
 
@@ -552,7 +579,12 @@ static int cmd_pack(int argc, char ** argv) {
         }
         else if (a == "--gu-dtype" && i + 1 < argc)        gu_dt_str        = argv[++i];
         else if (a == "--dn-dtype" && i + 1 < argc)        dn_dt_str        = argv[++i];
-        else if (a == "--awq-alpha" && i + 1 < argc)       awq_alpha        = (float) atof(argv[++i]);
+        else if (a == "--n-ff" && i + 1 < argc)            target_n_ff      = atoi(argv[++i]);
+        else if (a == "--awq-alpha" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            if (v == "auto") { awq_auto = true; awq_alpha = 0.50f; }
+            else { awq_auto = false; awq_alpha = (float) atof(v.c_str()); }
+        }
         else if (a == "--attn-dtype" && i + 1 < argc)      attn_dt_str      = argv[++i];
         else if (a == "--core-attn-dtype" && i + 1 < argc) core_attn_dt_str = argv[++i];
         else if (a == "--router-dtype" && i + 1 < argc)    router_dt_str    = argv[++i];
@@ -560,6 +592,10 @@ static int cmd_pack(int argc, char ** argv) {
         else if (a == "--fuse-qgr" && i + 1 < argc)        fuse_qgr         = atoi(argv[++i]) != 0;
         else if (a == "--threads" && i + 1 < argc)         n_threads        = std::max(1, atoi(argv[++i]));
         else { fprintf(stderr, "pack: unknown option %s\n", a.c_str()); return 1; }
+    }
+    if (target_n_ff < 128 || target_n_ff > 1152 || (target_n_ff % 128) != 0) {
+        fprintf(stderr, "pack: --n-ff must be a multiple of 128 in [128..1152] (got %d)\n", target_n_ff);
+        return 1;
     }
 
     const double t0 = now_s();
@@ -579,9 +615,9 @@ static int cmd_pack(int argc, char ** argv) {
     hdr.magic        = inkpack::MAGIC;
     hdr.version      = inkpack::VERSION;
     hdr.header_bytes = sizeof(inkpack::InkPackHeader);
-    hdr.flags        = (awq_alpha > 0.0f ? 1u : 0u) | (fuse_qgr ? 2u : 0u) | 4u;
+    hdr.flags        = ((awq_auto || awq_alpha > 0.0f) ? 1u : 0u) | (fuse_qgr ? 2u : 0u) | 4u;
     hdr.n_embd       = u32("inkling2_loop.embedding_length");
-    hdr.n_ff         = 1152;
+    hdr.n_ff         = (uint32_t) target_n_ff;
     hdr.n_head       = 24;
     hdr.n_head_kv    = 8;
     hdr.head_dim     = 128;
@@ -640,11 +676,60 @@ static int cmd_pack(int argc, char ** argv) {
 
     // Pre-compute AWQ scales per layer & output
     std::vector<std::vector<float>> awq_q(24), awq_k(24), awq_v(24), awq_f(24);
+    auto bn = [](int il, const std::string & s) { return "blk." + std::to_string(il) + "." + s; };
     for (int ip = 0; ip < 24; ++ip) {
         awq_q[ip] = compute_awq_scales(&cal.attn_q_sq[(size_t) ip * 2304], cal.attn_q_cnt[ip], 2304, awq_alpha);
         awq_k[ip] = swa[ip] ? awq_q[ip] : compute_awq_scales(&cal.attn_k_sq[(size_t) ip * 2304], cal.attn_k_cnt[ip], 2304, awq_alpha);
         awq_v[ip] = swa[ip] ? awq_q[ip] : compute_awq_scales(&cal.attn_v_sq[(size_t) ip * 2304], cal.attn_v_cnt[ip], 2304, awq_alpha);
-        awq_f[ip] = compute_awq_scales(&cal.ffn_in_sq[(size_t) ip * 2304], cal.ffn_in_cnt[ip], 2304, awq_alpha);
+        if (awq_auto && cal.ffn_in_cnt[ip] > 0) {
+            // Grid-search optimal AWQ alpha for this layer's MoE gate_up quant type (never hurts IQ1_S!)
+            const inkpack::MoeDtype gu_dt = parse_moe_dtype(gu_dt_str, ip);
+            const SrcTensor & st_gu = src_map[bn(ip, "ffn_gate_up_exps.weight")];
+            const size_t src_row_b = ggml_row_size(st_gu.type, 2304);
+            const size_t src_gu_b  = src_row_b * 2304;
+            const int sample_rows  = 64;
+            const int sample_e     = plans[ip].surv_orig[0];
+            std::vector<uint8_t> raw_s((size_t) sample_rows * src_row_b);
+            std::vector<float>   f_s((size_t) sample_rows * 2304);
+            pread_all(fd_in, raw_s.data(), raw_s.size(), st_gu.foff + (uint64_t) sample_e * src_gu_b);
+            ggml_get_type_traits(st_gu.type)->to_float(raw_s.data(), f_s.data(), (int64_t) sample_rows * 2304);
+
+            const double inv_cnt = 1.0 / (double) cal.ffn_in_cnt[ip];
+            const float cands[5] = {0.0f, 0.20f, 0.35f, 0.50f, 0.70f};
+            float best_a = 0.0f;
+            double best_mse = 1e300;
+            std::vector<float> row_s(2304), dec(2304), imp(2304);
+            std::vector<uint8_t> qbuf(inkpack::moe_row_bytes(gu_dt, 2304));
+            for (float ca : cands) {
+                auto sc = compute_awq_scales(&cal.ffn_in_sq[(size_t) ip * 2304], cal.ffn_in_cnt[ip], 2304, ca);
+                double im_m = 0.0;
+                for (int c = 0; c < 2304; ++c) {
+                    const float v = (float)(cal.ffn_in_sq[(size_t) ip * 2304 + c] * inv_cnt) / (sc[c] * sc[c]);
+                    imp[c] = v; im_m += v;
+                }
+                im_m = std::max(1e-12, im_m / 2304.0);
+                for (int c = 0; c < 2304; ++c) imp[c] = std::max(1e-4f, (float)(imp[c] / im_m));
+                double mse = 0.0;
+                for (int r = 0; r < sample_rows; ++r) {
+                    const float * orig = f_s.data() + (size_t) r * 2304;
+                    for (int c = 0; c < 2304; ++c) row_s[c] = orig[c] * sc[c];
+                    quantize_q2l_row(gu_dt, row_s.data(), imp.data(), 2304, qbuf.data());
+                    if (gu_dt == inkpack::DTYPE_Q2L64)
+                        inkpack::dequantize_q2l64_row((const inkpack::blk_q2l64 *) qbuf.data(), 2304, dec.data());
+                    else
+                        inkpack::dequantize_q2l128_row((const inkpack::blk_q2l128 *) qbuf.data(), 2304, dec.data());
+                    for (int c = 0; c < 2304; ++c) {
+                        const double diff = (double) orig[c] - (double)(dec[c] / sc[c]);
+                        mse += (cal.ffn_in_sq[(size_t) ip * 2304 + c] * inv_cnt) * diff * diff;
+                    }
+                }
+                if (mse < best_mse) { best_mse = mse; best_a = ca; }
+            }
+            awq_f[ip] = compute_awq_scales(&cal.ffn_in_sq[(size_t) ip * 2304], cal.ffn_in_cnt[ip], 2304, best_a);
+            fprintf(stderr, "pack: L%02d auto AWQ ffn_alpha = %.2f\n", ip, best_a);
+        } else {
+            awq_f[ip] = compute_awq_scales(&cal.ffn_in_sq[(size_t) ip * 2304], cal.ffn_in_cnt[ip], 2304, awq_alpha);
+        }
     }
     auto awq_o = compute_awq_scales(cal.out_in_sq.data(), cal.out_in_cnt, 2304, awq_alpha);
 
@@ -721,7 +806,6 @@ static int cmd_pack(int argc, char ** argv) {
         emit_res("output_res_query.weight", GGML_TYPE_F32, ne0, ne1, 1, 1, oq.data(), oq.size() * 4);
     }
 
-    auto bn = [](int il, const std::string & s) { return "blk." + std::to_string(il) + "." + s; };
     const char * ctrl_names[4] = {"q", "k", "v", "ffn"};
 
     for (int il = 0; il < 24; ++il) {
@@ -873,8 +957,8 @@ static int cmd_pack(int argc, char ** argv) {
         hdr.n_experts[ip] = (uint16_t) n_keep;
         hdr.gu_dtype[ip]  = (uint8_t) gu_dt;
         hdr.dn_dtype[ip]  = (uint8_t) dn_dt;
-        hdr.gu_stride[ip] = inkpack::align_up(inkpack::moe_expert_bytes(gu_dt, 2304, 2304), inkpack::TENSOR_ALIGN);
-        hdr.dn_stride[ip] = inkpack::align_up(inkpack::moe_expert_bytes(dn_dt, 1152, 2304), inkpack::TENSOR_ALIGN);
+        hdr.gu_stride[ip] = inkpack::align_up(inkpack::moe_expert_bytes(gu_dt, 2304, 2 * target_n_ff), inkpack::TENSOR_ALIGN);
+        hdr.dn_stride[ip] = inkpack::align_up(inkpack::moe_expert_bytes(dn_dt, target_n_ff, 2304), inkpack::TENSOR_ALIGN);
 
         for (int k = 0; k < n_keep; ++k) emap.orig_id[ip][k] = (int16_t) pl.surv_orig[k];
 
@@ -916,23 +1000,52 @@ static int cmd_pack(int argc, char ** argv) {
         // Parallel repack of the n_keep experts in this layer (each thread uses ~24 MiB RAM!)
         std::atomic<int> next_k{0};
         const size_t gu_row_b = inkpack::moe_row_bytes(gu_dt, 2304);
-        const size_t dn_row_b = inkpack::moe_row_bytes(dn_dt, 1152);
+        const size_t dn_row_b = inkpack::moe_row_bytes(dn_dt, target_n_ff);
         const auto & s_f = awq_f[ip];
 
         auto worker = [&]() {
             std::vector<uint8_t> raw_gu(src_gu_bytes), raw_dn(src_dn_bytes);
             std::vector<float> f_gu(2304 * 2304), f_dn(2304 * 1152);
             std::vector<uint8_t> out_gu(hdr.gu_stride[ip]), out_dn(hdr.dn_stride[ip]);
-            std::vector<float> imp_x(2304), imp_h(1152);
+            std::vector<float> imp_x(2304), imp_h(1152), imp_h_kept(target_n_ff), dn_row_buf(target_n_ff);
+            std::vector<int> keep_n(target_n_ff);
 
             for (;;) {
                 const int k = next_k.fetch_add(1);
                 if (k >= n_keep) break;
                 const int orig_e = pl.surv_orig[k];
                 const uint64_t ec = std::max<uint64_t>(1, cal.exp_count[(size_t) ip * 128 + orig_e]);
+                const float gsc = gu_sc[orig_e];
+                const float dsc = dn_sc[orig_e];
+
+                if (!pread_all(fd_in, raw_gu.data(), src_gu_bytes, st_gu.foff + (uint64_t) orig_e * src_gu_bytes)) abort();
+                if (!pread_all(fd_in, raw_dn.data(), src_dn_bytes, st_dn.foff + (uint64_t) orig_e * src_dn_bytes)) abort();
+
+                // Optional per-expert structured hidden-neuron pruning (1152 -> target_n_ff)
+                bool dn_dequantized = false;
+                if (target_n_ff < 1152) {
+                    ggml_get_type_traits(st_dn.type)->to_float(raw_dn.data(), f_dn.data(), 2304LL * 1152LL);
+                    dn_dequantized = true;
+                    const float * ex_h = &cal.exp_h_sq[((size_t) ip * 128 + orig_e) * 1152];
+                    float n_score[1152];
+                    int n_ord[1152];
+                    double col_sq[1152] = {};
+                    for (int r = 0; r < 2304; ++r) {
+                        const float * dr = f_dn.data() + (size_t) r * 1152;
+                        for (int c = 0; c < 1152; ++c) col_sq[c] += (double) dr[c] * (double) dr[c];
+                    }
+                    for (int c = 0; c < 1152; ++c) {
+                        n_ord[c] = c;
+                        n_score[c] = sqrtf((float)(ex_h[c] / (float) ec + 0.01f * layer_h_avg[c])) * (float) sqrt(col_sq[c]);
+                    }
+                    std::nth_element(n_ord, n_ord + target_n_ff, n_ord + 1152, [&](int a, int b) { return n_score[a] > n_score[b]; });
+                    keep_n.assign(n_ord, n_ord + target_n_ff);
+                    std::sort(keep_n.begin(), keep_n.end());
+                } else {
+                    for (int j = 0; j < 1152; ++j) keep_n[j] = j;
+                }
 
                 // --- 1. gate_up: dequant -> fold gu_scale & AWQ -> pair-interleave [g_r, u_r] -> quantize INK_Q2L
-                if (!pread_all(fd_in, raw_gu.data(), src_gu_bytes, st_gu.foff + (uint64_t) orig_e * src_gu_bytes)) abort();
                 ggml_get_type_traits(st_gu.type)->to_float(raw_gu.data(), f_gu.data(), 2304LL * 2304LL);
 
                 const float * ex_x = &cal.exp_x_sq[((size_t) ip * 128 + orig_e) * 2304];
@@ -946,25 +1059,23 @@ static int cmd_pack(int argc, char ** argv) {
                 im_mean = std::max(1e-12, im_mean / 2304.0);
                 for (int c = 0; c < 2304; ++c) imp_x[c] = std::max(1e-4f, (float)(imp_x[c] / im_mean));
 
-                const float gsc = gu_sc[orig_e];
                 memset(out_gu.data(), 0, out_gu.size());
-                for (int r = 0; r < 1152; ++r) {
-                    // Gate row r -> output row 2*r
+                for (int j = 0; j < target_n_ff; ++j) {
+                    const int r = keep_n[j];
+                    // Gate row r -> output row 2*j
                     float * g_row = f_gu.data() + (size_t) r * 2304;
                     for (int c = 0; c < 2304; ++c) g_row[c] *= (gsc * s_f[c]);
-                    quantize_q2l_row(gu_dt, g_row, imp_x.data(), 2304, out_gu.data() + (size_t)(2 * r) * gu_row_b);
-                    // Up row (1152 + r) -> output row 2*r + 1
+                    quantize_q2l_row(gu_dt, g_row, imp_x.data(), 2304, out_gu.data() + (size_t)(2 * j) * gu_row_b);
+                    // Up row (1152 + r) -> output row 2*j + 1
                     float * u_row = f_gu.data() + (size_t)(1152 + r) * 2304;
                     for (int c = 0; c < 2304; ++c) u_row[c] *= (gsc * s_f[c]);
-                    quantize_q2l_row(gu_dt, u_row, imp_x.data(), 2304, out_gu.data() + (size_t)(2 * r + 1) * gu_row_b);
+                    quantize_q2l_row(gu_dt, u_row, imp_x.data(), 2304, out_gu.data() + (size_t)(2 * j + 1) * gu_row_b);
                 }
                 if (!pwrite_all(fd_out, out_gu.data(), out_gu.size(), hdr.moe_off + hdr.gu_off[ip] + (uint64_t) k * hdr.gu_stride[ip])) abort();
 
-                // --- 2. down: bit-exact fast path if Q2_0 -> Q2L64, else weighted quantize
-                if (!pread_all(fd_in, raw_dn.data(), src_dn_bytes, st_dn.foff + (uint64_t) orig_e * src_dn_bytes)) abort();
+                // --- 2. down: bit-exact fast path if Q2_0 -> Q2L64 & full n_ff=1152, else weighted quantize
                 memset(out_dn.data(), 0, out_dn.size());
-                const float dsc = dn_sc[orig_e];
-                if (st_dn.type == GGML_TYPE_Q2_0 && dn_dt == inkpack::DTYPE_Q2L64) {
+                if (target_n_ff == 1152 && st_dn.type == GGML_TYPE_Q2_0 && dn_dt == inkpack::DTYPE_Q2L64) {
                     convert_q2_0_expert_to_q2l64(raw_dn.data(), 2304, 1152, dsc, out_dn.data());
                     if (!checked_q2_exact && k == 0) {
                         checked_q2_exact = true;
@@ -980,20 +1091,20 @@ static int cmd_pack(int argc, char ** argv) {
                         if (mx >= 5e-3f) abort();
                     }
                 } else {
-                    ggml_get_type_traits(st_dn.type)->to_float(raw_dn.data(), f_dn.data(), 2304LL * 1152LL);
+                    if (!dn_dequantized) ggml_get_type_traits(st_dn.type)->to_float(raw_dn.data(), f_dn.data(), 2304LL * 1152LL);
                     const float * ex_h = &cal.exp_h_sq[((size_t) ip * 128 + orig_e) * 1152];
                     double hm_mean = 0.0;
                     for (int c = 0; c < 1152; ++c) {
                         const float v = ex_h[c] / (float) ec + 0.05f * layer_h_avg[c];
                         imp_h[c] = v;
-                        hm_mean += v;
                     }
-                    hm_mean = std::max(1e-12, hm_mean / 1152.0);
-                    for (int c = 0; c < 1152; ++c) imp_h[c] = std::max(1e-4f, (float)(imp_h[c] / hm_mean));
+                    for (int j = 0; j < target_n_ff; ++j) { imp_h_kept[j] = imp_h[keep_n[j]]; hm_mean += imp_h_kept[j]; }
+                    hm_mean = std::max(1e-12, hm_mean / (double) target_n_ff);
+                    for (int j = 0; j < target_n_ff; ++j) imp_h_kept[j] = std::max(1e-4f, (float)(imp_h_kept[j] / hm_mean));
                     for (int r = 0; r < 2304; ++r) {
-                        float * d_row = f_dn.data() + (size_t) r * 1152;
-                        if (dsc != 1.0f) for (int c = 0; c < 1152; ++c) d_row[c] *= dsc;
-                        quantize_q2l_row(dn_dt, d_row, imp_h.data(), 1152, out_dn.data() + (size_t) r * dn_row_b);
+                        const float * d_row = f_dn.data() + (size_t) r * 1152;
+                        for (int j = 0; j < target_n_ff; ++j) dn_row_buf[j] = d_row[keep_n[j]] * dsc;
+                        quantize_q2l_row(dn_dt, dn_row_buf.data(), imp_h_kept.data(), target_n_ff, out_dn.data() + (size_t) r * dn_row_b);
                     }
                 }
                 if (!pwrite_all(fd_out, out_dn.data(), out_dn.size(), hdr.moe_off + hdr.dn_off[ip] + (uint64_t) k * hdr.dn_stride[ip])) abort();
