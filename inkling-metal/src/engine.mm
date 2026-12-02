@@ -7,6 +7,7 @@
 
 #include "engine.h"
 #include "cpu_hybrid.h"
+#include "inkpack_spec.h"
 
 #include "ggml.h"
 #include "gguf.h"
@@ -235,6 +236,102 @@ struct Engine::Impl {
     bool verify_mode = false;
     int last_verify_pos0 = 0, last_verify_T = 0;
     IOPool io;
+
+    // ---------------------------------------------------------- SHRT (2-stage SVD LM-head) + VCFG + cal_dump
+    ink_spec::ShrtHeader shrt_hdr{};
+    id<MTLBuffer> b_shrt = nil, b_shrt_z = nil, b_shrt_cand_sc = nil, b_shrt_cand_id = nil, b_shrt_ids = nil;
+    int shrt_K = 0;
+
+    ink_spec::VcfgSection vcfg{};
+    bool has_vcfg = false;
+    uint64_t skip_moe_mask = 0;
+    uint64_t skip_visit_mask = 0;
+
+    bool cal_mode = false;
+    struct VisitAudit {
+        double sum_attn_rel = 0, sum_moe_rel = 0, sum_cos = 0;
+        double sum_top1 = 0, sum_top4 = 0, sum_k85 = 0;
+        uint64_t n = 0;
+        uint64_t n_route = 0;
+    };
+    VisitAudit cal_audit[N_SLOT];
+    std::vector<uint16_t> cal_emb, cal_pre, cal_p0, cal_p1, cal_fin;
+
+    bool visit_skip_moe(int il) const {
+        if (il < 0 || il >= N_SLOT) return false;
+        if ((skip_moe_mask >> il) & 1ULL) return true;
+        return has_vcfg && (vcfg.skip_flags[il] & ink_spec::VSKIP_MOE) != 0;
+    }
+    bool visit_skip_all(int il) const {
+        if (il < 0 || il >= N_SLOT) return false;
+        if ((skip_visit_mask >> il) & 1ULL) return true;
+        return has_vcfg && (vcfg.skip_flags[il] & ink_spec::VSKIP_VISIT) != 0;
+    }
+
+    void lm_head_shrt(id<MTLComputeCommandEncoder> e, id<MTLBuffer> xb, size_t xoff, int T) {
+        const int R = (int) shrt_hdr.rank;
+        const int K = shrt_K;
+        // Stage 0: z[T, R] = x[T, D] @ V_R^T
+        {
+            struct { int32_t D, R, T; } a = {N_EMBD, R, T};
+            [e setComputePipelineState:pipe_lit("ink_lm_svd_proj")];
+            [e setBytes:&a length:sizeof(a) atIndex:0];
+            [e setBuffer:b_shrt offset:shrt_hdr.v_off atIndex:1];
+            [e setBuffer:xb offset:xoff atIndex:2];
+            [e setBuffer:b_shrt_z offset:0 atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((R + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        }
+        bar();
+        // Stage 1: U_R @ z -> approx softcapped logits + 16384 candidates/token
+        {
+            struct { int32_t R, V, V_pad, T; float softcap; } a = {R, n_vocab, n_vocab_pad, T, softcap};
+            if (T == 1) {
+                [e setComputePipelineState:pipe_lit("ink_lm_svd_stage1_q8_t1")];
+                [e setBytes:&a length:sizeof(a) atIndex:0];
+                [e setBuffer:b_shrt offset:shrt_hdr.u_off atIndex:1];
+                [e setBuffer:b_shrt offset:shrt_hdr.u_sc_off atIndex:2];
+                [e setBuffer:b_shrt_z offset:0 atIndex:3];
+                [e setBuffer:b_logits offset:0 atIndex:4];
+                [e setBuffer:b_shrt_cand_sc offset:0 atIndex:5];
+                [e setBuffer:b_shrt_cand_id offset:0 atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            } else {
+                [e setComputePipelineState:pipe_lit("ink_lm_svd_stage1_q8_batch")];
+                [e setBytes:&a length:sizeof(a) atIndex:0];
+                [e setBuffer:b_shrt offset:shrt_hdr.u_off atIndex:1];
+                [e setBuffer:b_shrt offset:shrt_hdr.u_sc_off atIndex:2];
+                [e setBuffer:b_shrt_z offset:0 atIndex:3];
+                [e setBuffer:b_logits offset:0 atIndex:4];
+                [e setBuffer:b_shrt_cand_sc offset:0 atIndex:5];
+                [e setBuffer:b_shrt_cand_id offset:0 atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake(256, (T + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            }
+        }
+        bar();
+        // Stage 1.5: 1024-bin histogram exact top-K compaction (16384 -> K)
+        {
+            struct { int32_t n_cand, K, T; } a = {16384, K, T};
+            [e setComputePipelineState:pipe_lit("ink_lm_shortlist_select")];
+            [e setBytes:&a length:sizeof(a) atIndex:0];
+            [e setBuffer:b_shrt_cand_sc offset:0 atIndex:1];
+            [e setBuffer:b_shrt_cand_id offset:0 atIndex:2];
+            [e setBuffer:b_shrt_ids offset:0 atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(1, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+        // Stage 2: Exact Q3_K mat-vec + softcap on ONLY top-K candidate rows
+        {
+            struct { int32_t ne00, ne01, K, T, dst_stride; uint64_t nb01; float softcap; } a =
+                {(int32_t) output.ne[0], n_vocab, K, T, n_vocab_pad, ggml_row_size(output.type, output.ne[0]), softcap};
+            [e setComputePipelineState:pipe_lit("ink_mv_q3_K_indexed")];
+            [e setBytes:&a length:sizeof(a) atIndex:0];
+            [e setBuffer:res offset:output.off atIndex:1];
+            [e setBuffer:xb offset:xoff atIndex:2];
+            [e setBuffer:b_shrt_ids offset:0 atIndex:3];
+            [e setBuffer:b_logits offset:0 atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake((K + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+        }
+    }
 
     // ---------------------------------------------------------- metal helpers
     id<MTLBuffer> buf(size_t bytes) { return [dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared]; }
@@ -962,6 +1059,44 @@ struct Engine::Impl {
             int32_t * tbl = (int32_t *) b_slot_tbl.contents;
             for (int i = 0; i < N_PHYS * N_EXPERT; ++i) tbl[i] = -1;
         }
+        // Optional SHRT (2-stage SVD LM-head shortlist)
+        if (const char * sp = getenv("INK_SHRT_PATH")) {
+            FILE * sf = fopen(sp, "rb");
+            if (!sf) { err = std::string("cannot open INK_SHRT_PATH ") + sp; return false; }
+            fseek(sf, 0, SEEK_END);
+            const size_t sz = (size_t) ftell(sf);
+            fseek(sf, 0, SEEK_SET);
+            if (sz < sizeof(ink_spec::ShrtHeader)) { fclose(sf); err = "SHRT file too small"; return false; }
+            b_shrt = buf_vm(sz, true);
+            if (!b_shrt || fread(b_shrt.contents, 1, sz, sf) != sz) { fclose(sf); err = "cannot read SHRT"; return false; }
+            fclose(sf);
+            memcpy(&shrt_hdr, b_shrt.contents, sizeof(shrt_hdr));
+            if (shrt_hdr.magic != ink_spec::TAG_SHRT || shrt_hdr.mode != ink_spec::SHRT_MODE_SVD_Q8 ||
+                (int) shrt_hdr.n_embd != N_EMBD || (int) shrt_hdr.n_vocab != n_vocab) {
+                err = "SHRT header mismatch"; return false;
+            }
+            shrt_K = getenv("INK_SHRT_K") ? atoi(getenv("INK_SHRT_K")) : (int) shrt_hdr.default_K;
+            shrt_K = std::max(64, std::min(8192, shrt_K));
+            b_shrt_z       = buf(8 * shrt_hdr.rank * sizeof(uint16_t));
+            b_shrt_cand_sc = buf(8 * 16384 * sizeof(float));
+            b_shrt_cand_id = buf(8 * 16384 * sizeof(int32_t));
+            b_shrt_ids     = buf(8 * (size_t) shrt_K * sizeof(int32_t));
+            if (opt.verbose) fprintf(stderr, "ink: loaded SHRT %s (R=%u, K=%d, %.2f MiB)\n",
+                                     sp, shrt_hdr.rank, shrt_K, sz / 1048576.0);
+        }
+        // Optional VCFG (per-visit 48-visit budgets & skip masks)
+        if (const char * vp = getenv("INK_VCFG_PATH")) {
+            FILE * vf = fopen(vp, "rb");
+            if (!vf || fread(&vcfg, sizeof(vcfg), 1, vf) != 1 || vcfg.magic != ink_spec::TAG_VCFG) {
+                if (vf) fclose(vf);
+                err = std::string("invalid INK_VCFG_PATH ") + vp; return false;
+            }
+            fclose(vf);
+            has_vcfg = true;
+            if (opt.verbose) fprintf(stderr, "ink: loaded VCFG %s\n", vp);
+        }
+        if (const char * sm = getenv("INK_SKIP_MOE_MASK"))   skip_moe_mask   = strtoull(sm, nullptr, 0);
+        if (const char * sv = getenv("INK_SKIP_VISIT_MASK")) skip_visit_mask = strtoull(sv, nullptr, 0);
         reset();
         return true;
     }
@@ -1691,6 +1826,10 @@ struct Engine::Impl {
 
     // ---------------------------------------------------------- one layer visit for T tokens at positions pos0..pos0+T-1
     void layer(int il, int ip, int T, std::vector<int> & blocks, const std::vector<int> * bank, int bank_out) {
+        if (visit_skip_all(il)) {
+            if (ip % BLOCK == 0) { blocks.push_back(arena_add(b_cur, T)); bar(); }
+            return;
+        }
         const Layer & l = L[ip];
         const bool swa = l.swa, loop = bank != nullptr;
         const int pos0 = n_past;
@@ -1907,7 +2046,7 @@ struct Engine::Impl {
         }
         proj(enc, l.wo, b_att, T, b_o);
         bar();
-        const bool fuse_post_t1 = (T == 1 && !dump && fused_dense);
+        const bool fuse_post_t1 = (T == 1 && !dump && !cal_mode && fused_dense);
         if (fuse_post_t1) {
             if (ip % BLOCK == 0) blocks.push_back(arena_add(b_inpSA, 1));
             const int32_t has_tr = (verify_mode && b_hist_trace) ? 1 : 0;
@@ -1924,6 +2063,7 @@ struct Engine::Impl {
             [enc setBuffer:b_arena offset:0 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             bar();
+            if (visit_skip_moe(il)) return;
             tag("mix_ffn");
             {
                 std::vector<int> stt = blocks; stt.push_back(ARENA_TMP);
@@ -1938,6 +2078,17 @@ struct Engine::Impl {
                 dumpbuf("Qcur" + sfx, b_q, T * N_Q); dumpbuf("Kcur" + sfx, b_k, T * KV_W); dumpbuf("Vcur" + sfx, b_v, T * KV_W);
                 dumpbuf("Rcur" + sfx, b_r, T * N_REL * N_HEAD); dumpbuf("attn_out" + sfx, b_o, row);
             }
+            if (cal_mode) {
+                end_wait();
+                const float * po = (const float *) b_o.contents;
+                const float * pi = (const float *) b_inpSA.contents;
+                for (int t = 0; t < T; ++t) {
+                    double no = 0, ni = 0;
+                    for (int j = 0; j < N_EMBD; ++j) { double a = po[(size_t)t*N_EMBD+j], b = pi[(size_t)t*N_EMBD+j]; no += a*a; ni += b*b; }
+                    cal_audit[il].sum_attn_rel += sqrt(no) / (sqrt(ni) + 1e-12);
+                }
+                begin();
+            }
             tag("residual");
             if (ip % BLOCK == 0) {
                 blocks.push_back(arena_add(b_inpSA, T));
@@ -1946,6 +2097,7 @@ struct Engine::Impl {
                 ew(enc, "ink_add", {(int) row, 0, 0, 0, 0}, {b_inpSA, b_o, b_cur});
             }
             bar();
+            if (visit_skip_moe(il)) return;
             copy(enc, b_cur, 0, b_ffn_inp, 0, (int) row);
             tag("mix_ffn");
             {
@@ -1993,6 +2145,25 @@ struct Engine::Impl {
             bar();
             ew(enc, "ink_add", {(int) row, 0, 0, 0, 0}, {b_ffn_inp, b_moe, b_cur});
             bar();
+        }
+        if (cal_mode) {
+            end_wait();
+            const float * pm = (const float *) b_moe.contents;
+            const float * pf = (const float *) b_ffn_inp.contents;
+            const float * pi = (const float *) b_inpSA.contents;
+            const float * pc = (const float *) b_cur.contents;
+            for (int t = 0; t < T; ++t) {
+                double nm = 0, nf = 0, dp = 0, ni = 0, nc = 0;
+                for (int j = 0; j < N_EMBD; ++j) {
+                    const size_t idx = (size_t) t * N_EMBD + j;
+                    double vm = pm[idx], vf = pf[idx], vi = pi[idx], vc = pc[idx];
+                    nm += vm*vm; nf += vf*vf; dp += vi*vc; ni += vi*vi; nc += vc*vc;
+                }
+                cal_audit[il].sum_moe_rel += sqrt(nm) / (sqrt(nf) + 1e-12);
+                cal_audit[il].sum_cos     += dp / (sqrt(ni * nc) + 1e-12);
+                cal_audit[il].n++;
+            }
+            begin();
         }
         if (dump) { sync_dump(); dumpbuf("ffn_out" + sfx, b_moe, row); dumpbuf("l_out" + sfx, b_cur, row); }
     }
@@ -2146,6 +2317,12 @@ struct Engine::Impl {
             if (top_p_p2 >= 0.0f) eff_top_p = top_p_p2;
             if (min_k_p2 > 0)     eff_min_k = min_k_p2;
             if (topk_p2  > 0)     eff_topk  = topk_p2;
+        }
+        if (has_vcfg && il >= 0 && il < N_SLOT) {
+            if (vcfg.topk[il] > 0)       eff_topk  = std::min(N_USED, (int) vcfg.topk[il]);
+            if (vcfg.min_k[il] > 0)      eff_min_k = std::min(eff_topk, (int) vcfg.min_k[il]);
+            if (vcfg.top_p[il] > 0.0f)   eff_top_p = vcfg.top_p[il];
+            if (vcfg.prob_tau[il] > 0.0f) eff_tau  = vcfg.prob_tau[il];
         }
         if (res_top_p && eff_top_p > 0.0f && eff_top_p < 1.0f) eff_top_p = -eff_top_p;
     }
@@ -2402,6 +2579,24 @@ struct Engine::Impl {
                 order[x] = x;
             }
             std::partial_sort(order, order + N_USED, order + N_EXPERT, [&](int a, int b) { return sel[a] > sel[b]; });
+            if (cal_mode && il >= 0 && il < N_SLOT) {
+                int tmp_o[N_USED];
+                for (int k = 0; k < N_USED; ++k) tmp_o[k] = order[k];
+                std::sort(tmp_o, tmp_o + N_USED, [&](int a, int b) { return prob[a] > prob[b]; });
+                float ps = 0; for (int k = 0; k < N_USED; ++k) ps += prob[tmp_o[k]];
+                const float inv = 1.0f / (ps + 1e-20f);
+                float c4 = 0, cum = 0; int k85 = N_USED;
+                for (int k = 0; k < N_USED; ++k) {
+                    const float p = prob[tmp_o[k]] * inv;
+                    if (k < 4) c4 += p;
+                    cum += p;
+                    if (k85 == N_USED && cum >= 0.85f) k85 = k + 1;
+                }
+                cal_audit[il].sum_top1 += prob[tmp_o[0]] * inv;
+                cal_audit[il].sum_top4 += c4;
+                cal_audit[il].sum_k85  += k85;
+                cal_audit[il].n_route++;
+            }
             int tk = (T > 1 && prefill_topk > 0) ? prefill_topk : topk;
             if (T > 1 && prefill_topk == 0) {
                 int eff_topk, eff_min_k; float eff_tau, eff_tp;
@@ -2611,7 +2806,7 @@ struct Engine::Impl {
         const double t0 = now_s();
         arena_n = 1;                                      // row 0 is the temporary
         cpu_jobs.clear();
-        gpu_route_active = ((T == 1 && gpu_route && !dump && n_past >= 8) || (verify_mode && T <= 8));
+        gpu_route_active = (!cal_mode && ((T == 1 && gpu_route && !dump && n_past >= 8) || (verify_mode && T <= 8)));
         if (gpu_route_active) sync_slot_table();
         const double t_sync_end = now_s();
         if (verify_mode && !b_hist_trace) b_hist_trace = buf(8 * hist.length);
@@ -2679,10 +2874,21 @@ struct Engine::Impl {
             rmsnorm(enc, b_cur, 0, &tok_norm, 1, b_cur, 0, N_EMBD, T, eps);
             bar();
         }
+        auto append_fp16 = [&](id<MTLBuffer> bb, std::vector<uint16_t> & dst) {
+            end_wait();
+            const float * p = (const float *) bb.contents;
+            const size_t n = (size_t) T * N_EMBD;
+            const size_t old = dst.size();
+            dst.resize(old + n);
+            for (size_t i = 0; i < n; ++i) dst[old + i] = ggml_fp32_to_fp16(p[i]);
+            begin();
+        };
+        if (cal_mode) append_fp16(b_cur, cal_emb);
         std::vector<int> blocks;
         for (int il = 0; il < CORE_START; ++il) layer(il, il, T, blocks, nullptr, -1);
         copy(enc, b_cur, 0, b_prelude, 0, T * N_EMBD);
         bar();
+        if (cal_mode) append_fp16(b_cur, cal_pre);
         const std::vector<int> prelude_blocks = blocks;
         for (int pass = 0; pass < n_passes; ++pass) {
             std::vector<int> bank;
@@ -2699,6 +2905,8 @@ struct Engine::Impl {
                 const int il = pass == 0 ? ip : N_PHYS + (pass - 1) * (CORE_END - CORE_START) + (ip - CORE_START);
                 layer(il, ip, T, blocks, pass == 0 ? nullptr : &bank, bank_out);
             }
+            if (cal_mode && pass == 0) append_fp16(b_cur, cal_p0);
+            if (cal_mode && pass == 1) append_fp16(b_cur, cal_p1);
         }
         for (int il = CORE_END; il < N_PHYS; ++il) layer(il, il, T, blocks, nullptr, -1);
         tag("output_mix");
@@ -2709,10 +2917,13 @@ struct Engine::Impl {
             bar();
             rmsnorm(enc, b_x, 0, &output_norm, 1, b_x, 0, N_EMBD, T, eps);
             bar();
+            if (cal_mode) append_fp16(b_x, cal_fin);
             if (want_logits) {
                 tag("lm_head");
                 if (all_logits && T > 1) {
-                    if (T <= 8 && !prof && !dump && cpu_lm_pct > 0 && output.type == GGML_TYPE_Q3_K) {
+                    if (T <= 8 && b_shrt != nil && !dump && output.type == GGML_TYPE_Q3_K) {
+                        lm_head_shrt(enc, b_x, 0, T);
+                    } else if (T <= 8 && !prof && !dump && cpu_lm_pct > 0 && output.type == GGML_TYPE_Q3_K) {
                         const int n_cpu = (n_vocab * cpu_lm_pct / 100) & ~31;
                         const int n_gpu = (n_vocab - n_cpu) & ~31;
                         const uint64_t seq = ++ev_seq;
@@ -2730,6 +2941,8 @@ struct Engine::Impl {
                         bar();
                         ew(enc, "ink_softcap", {T * n_vocab_pad, softcap, 0, 0, 0}, {b_logits});
                     }
+                } else if (b_shrt != nil && !dump && output.type == GGML_TYPE_Q3_K) {
+                    lm_head_shrt(enc, b_x, (size_t)(T - 1) * N_EMBD * 4, 1);
                 } else if (T == 1 && !prof && !dump && cpu_lm_pct > 0 && output.type == GGML_TYPE_Q3_K) {
                     const int n_cpu = (n_vocab * cpu_lm_pct / 100) & ~31;
                     const int n_gpu = (n_vocab - n_cpu) & ~31;
@@ -3700,6 +3913,49 @@ struct Engine::Impl {
             fprintf(stderr, "cpu_hybrid Q3_K T=4  lm_head: rel %.2e %s | GPU100 %5.2f ms | C35 %5.2f (%.2fx) | C50 %5.2f (%.2fx)\n",
                     rel_b4, bad_b4 ? "FAIL" : "OK",
                     t_lmb[0] * 1e3, t_lmb[1] * 1e3, t_lmb[0] / t_lmb[1], t_lmb[2] * 1e3, t_lmb[0] / t_lmb[2]);
+
+            // SHRT 2-stage SVD shortlist LM-head benchmark (T=1 and T=4) when INK_SHRT_PATH is loaded!
+            if (b_shrt != nil) {
+                for (int Tt : {1, 4}) {
+                    const int RS = 12;
+                    // Time SHRT on GPU
+                    id<MTLCommandBuffer> c = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    id<MTLComputeCommandEncoder> saved_enc = enc;
+                    enc = e;
+                    for (int r = 0; r < RS; ++r) {
+                        lm_head_shrt(e, b_x, 0, Tt);
+                        bar();
+                    }
+                    enc = saved_enc;
+                    [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                    const double t_shrt = (c.GPUEndTime - c.GPUStartTime) / RS;
+                    // Verify exact top-1 match vs ref_l1 / ref_l4 on top-K entries
+                    const float * got = (const float *) b_logits.contents;
+                    int exact_am = 0;
+                    double max_short_err = 0.0;
+                    const int32_t * sids = (const int32_t *) b_shrt_ids.contents;
+                    for (int t = 0; t < Tt; ++t) {
+                        const float * ref_row = ref_l4.data() + t * n_vocab_pad;
+                        const float * got_row = got + t * n_vocab_pad;
+                        int a = 0, b = 0;
+                        for (int v = 1; v < n_vocab; ++v) {
+                            if (got_row[v] > got_row[a]) a = v;
+                            if (ref_row[v] > ref_row[b]) b = v;
+                        }
+                        if (a == b) exact_am++;
+                        for (int k = 0; k < shrt_K; ++k) {
+                            int id = sids[t * shrt_K + k];
+                            if (id >= 0 && id < n_vocab) max_short_err = std::max(max_short_err, (double) fabsf(got_row[id] - ref_row[id]));
+                        }
+                    }
+                    const double base_gpu = (Tt == 1) ? t_lm[0] : t_lmb[0];
+                    fprintf(stderr, "SHRT SVD Q3_K T=%d (R=%u, K=%d): %.2f ms (%.2fx vs GPU100 %.2f ms) | argmax %d/%d | max_short_err %.2e %s\n",
+                            Tt, shrt_hdr.rank, shrt_K, t_shrt * 1e3, base_gpu / t_shrt, base_gpu * 1e3,
+                            exact_am, Tt, max_short_err, max_short_err < 1e-2 ? "OK" : "FAIL");
+                    if (max_short_err >= 1e-2) fails++;
+                }
+            }
         }
         return fails;
     }
@@ -3771,6 +4027,68 @@ struct Engine::Impl {
         }
         return lg;
     }
+
+    bool cal_dump(const int32_t * tokens, int n, const std::string & out_cald_path) {
+        reset();
+        for (int il = 0; il < N_SLOT; ++il) cal_audit[il] = {};
+        cal_emb.clear(); cal_pre.clear(); cal_p0.clear(); cal_p1.clear(); cal_fin.clear();
+        cal_emb.reserve((size_t) n * N_EMBD);
+        cal_pre.reserve((size_t) n * N_EMBD);
+        cal_p0.reserve((size_t) n * N_EMBD);
+        cal_p1.reserve((size_t) n * N_EMBD);
+        cal_fin.reserve((size_t) n * N_EMBD);
+
+        cal_mode = true;
+        eval(tokens, n, false);
+        cal_mode = false;
+
+        // Print 48-visit sensitivity & router concentration table in execution order!
+        static const int exec_order[N_SLOT] = {
+             0, 1, 2, 3, 4, 5,
+             6, 7, 8, 9,10,11,12,13,14,15,16,17,
+            24,25,26,27,28,29,30,31,32,33,34,35,
+            36,37,38,39,40,41,42,43,44,45,46,47,
+            18,19,20,21,22,23
+        };
+        printf("\n=== 48-Visit Residual Delta & Router Concentration Audit (N=%d cal tokens) ===\n", n);
+        printf("%-4s %-4s %-6s | %-8s %-8s %-7s | %-6s %-6s %-5s\n",
+               "ord", "il", "stage", "attn_rel", "moe_rel", "cos_io", "top1%", "top4%", "k@85%");
+        for (int ord = 0; ord < N_SLOT; ++ord) {
+            const int il = exec_order[ord];
+            const int ip = il < N_PHYS ? il : CORE_START + (il - N_PHYS) % (CORE_END - CORE_START);
+            const char * stg = (ip < CORE_START) ? "PRE" : (ip >= CORE_END ? "CODA" : (il < N_PHYS ? "P0" : (il < N_PHYS + 12 ? "P1" : "P2")));
+            const auto & a = cal_audit[il];
+            const double dn = std::max<double>(1.0, (double) a.n);
+            const double dr = std::max<double>(1.0, (double) a.n_route);
+            printf("%3d  %2d   %-4s%02d | %8.4f %8.4f %7.4f | %5.1f%% %5.1f%% %5.2f\n",
+                   ord, il, stg, ip,
+                   a.sum_attn_rel / dn, a.sum_moe_rel / dn, a.sum_cos / dn,
+                   100.0 * a.sum_top1 / dr, 100.0 * a.sum_top4 / dr, a.sum_k85 / dr);
+        }
+
+        if (!out_cald_path.empty()) {
+            FILE * f = fopen(out_cald_path.c_str(), "wb");
+            if (!f) { fprintf(stderr, "ink: cannot write %s\n", out_cald_path.c_str()); return false; }
+            ink_spec::CaldHeader ch{};
+            ch.magic    = ink_spec::TAG_CALD;
+            ch.version  = 1;
+            ch.n_tokens = (uint32_t) n;
+            ch.n_embd   = N_EMBD;
+            ch.n_vocab  = (uint32_t) n_vocab;
+            ch.flags    = 0x1F;
+            fwrite(&ch, sizeof(ch), 1, f);
+            fwrite(tokens, sizeof(int32_t), (size_t) n, f);
+            fwrite(cal_emb.data(), sizeof(uint16_t), cal_emb.size(), f);
+            fwrite(cal_pre.data(), sizeof(uint16_t), cal_pre.size(), f);
+            fwrite(cal_p0.data(),  sizeof(uint16_t), cal_p0.size(),  f);
+            fwrite(cal_p1.data(),  sizeof(uint16_t), cal_p1.size(),  f);
+            fwrite(cal_fin.data(), sizeof(uint16_t), cal_fin.size(), f);
+            fclose(f);
+            const double mib = (sizeof(ch) + n * 4.0 + 5.0 * n * N_EMBD * 2.0) / 1048576.0;
+            printf("ink: wrote CALD %s (N=%d, %.2f MiB)\n", out_cald_path.c_str(), n, mib);
+        }
+        return true;
+    }
 };
 
 Engine::Engine() : p(new Impl) {}
@@ -3787,6 +4105,7 @@ void Engine::set_dump(DumpFn fn) { p->dump = std::move(fn); }
 int Engine::selftest() { return p->selftest(); }
 void Engine::report() { p->pregate_report(); }
 int Engine::autotune(const std::string & out) { return p->autotune(out); }
+bool Engine::cal_dump(const int32_t * t, int n, const std::string & out) { return p->cal_dump(t, n, out); }
 const Stats & Engine::stats() const { return p->st; }
 
 } // namespace ink

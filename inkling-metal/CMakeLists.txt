@@ -47,3 +47,11 @@ target_link_libraries(ink-check PRIVATE inkling)
 target_compile_definitions(ink-check PRIVATE INK_SHADER_DIR="${INK_SHADER_DIR}")
 
 add_executable(ioprobe tools/ioprobe.cpp)
+
+add_executable(ink-spec-fit tools/ink_spec_fit.cpp)
+target_include_directories(ink-spec-fit PRIVATE src ${LLAMA_INC})
+target_link_directories(ink-spec-fit PRIVATE ${LLAMA_LIB})
+target_link_libraries(ink-spec-fit PRIVATE ggml-base "-framework Accelerate")
+
+add_executable(ink-tok tools/ink_tok.cpp)
+link_llama(ink-tok)

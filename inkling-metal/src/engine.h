@@ -49,6 +49,7 @@ public:
     int  selftest();
     void report();                             // print optional study counters
     int  autotune(const std::string & out);    // kernel autotuning on real shapes; writes the tuning file                           // mat-mat vs mat-vec for every expert layout; returns failures
+    bool cal_dump(const int32_t * tokens, int n, const std::string & out_cald_path); // 48-visit sensitivity audit + FP16 calibration state dump
     const Stats & stats() const;
 private:
     struct Impl;

@@ -534,9 +534,23 @@ static int run_pqual(const char * model, const std::string & path) {
     return 0;
 }
 
+static int run_cal_dump(const char * model, const std::string & toks_file, const std::string & out_cald) {
+    FILE * f = fopen(toks_file.c_str(), "rb");
+    if (!f) { fprintf(stderr, "cannot read %s\n", toks_file.c_str()); return 1; }
+    int32_t hdr[3]; fread(hdr, sizeof(hdr), 1, f);
+    const int max_n = getenv("INK_CAL_N") ? std::min(hdr[0], atoi(getenv("INK_CAL_N"))) : hdr[0];
+    std::vector<int32_t> toks(max_n);
+    fread(toks.data(), 4, toks.size(), f);
+    fclose(f);
+    ink::Engine eng; std::string err;
+    if (!eng.init(opts(model), err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+    return eng.cal_dump(toks.data(), (int) toks.size(), out_cald) ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
-    if (argc < 4) { fprintf(stderr, "usage: ink-check act|greedy MODEL GOLDEN\n"); return 1; }
+    if (argc < 4) { fprintf(stderr, "usage: ink-check act|greedy|cal_dump MODEL GOLDEN [OUT]\n"); return 1; }
     const std::string mode = argv[1];
+    if (mode == "cal_dump") return run_cal_dump(argv[2], argv[3], argc >= 5 ? argv[4] : "");
     if (mode == "act") return run_act(argv[2], argv[3]);
     if (mode == "bench") return run_bench(argv[2], argv[3]);
     if (mode == "vbench") return run_verify_bench(argv[2], argv[3]);
