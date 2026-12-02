@@ -1440,9 +1440,8 @@ static int cmd_verify_moe(int argc, char ** argv) {
         if (!strcmp(argv[i], "--tokens") && i + 1 < argc) n_tok = atoi(argv[++i]);
     }
 
-    CalibData cal;
-    std::string err;
-    if (!cal.load(calib_path, err)) { fprintf(stderr, "verify-moe: %s\n", err.c_str()); return 1; }
+    ink::CalibData cal;
+    if (!cal.load(calib_path)) { fprintf(stderr, "verify-moe: failed to load %s\n", calib_path.c_str()); return 1; }
 
     // Open GGUF
     ggml_context * meta = nullptr;

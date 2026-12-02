@@ -1003,8 +1003,7 @@ struct Engine::Impl {
             ::close(pfd);
         } else if (cal_path && cal_path[0] && bud_str && atoi(bud_str) > 0) {
             CalibData cal;
-            std::string cerr;
-            if (!cal.load(cal_path, cerr)) { fprintf(stderr, "ink: INK_PRUNE_CALIB load failed: %s\n", cerr.c_str()); return; }
+            if (!cal.load(cal_path)) { fprintf(stderr, "ink: INK_PRUNE_CALIB load failed: %s\n", cal_path); return; }
             const int budget = std::min(N_PHYS * N_EXPERT, std::max(N_PHYS * N_USED, atoi(bud_str)));
             const int min_ne = getenv("INK_PRUNE_MIN") ? std::max(N_USED, atoi(getenv("INK_PRUNE_MIN"))) : 40;
             const int fixed_ne = getenv("INK_PRUNE_FIXED") ? atoi(getenv("INK_PRUNE_FIXED")) : 0;
