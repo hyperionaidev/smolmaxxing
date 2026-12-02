@@ -32,6 +32,7 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ink {
 
@@ -244,10 +245,13 @@ struct Engine::Impl {
     // VCFG per-visit budgets
     bool has_vcfg = false;
     inkpack::VcfgSection vcfg = {};
-    // .inkpack scratch buffers & Round-3 GPU prefill / Q4_K BN=64 / early-commit toggles
+    // .inkpack scratch buffers & Round-3 GPU prefill / Q4_K BN=64 / GGUF grouped / Core-Pin / early-commit toggles
     id<MTLBuffer> b_qgr = nil, b_moe_tiles = nil, b_top_pf = nil, b_moe_ind = nil;
-    bool gpu_pf_route    = !getenv("INK_GPU_PF_ROUTE") || atoi(getenv("INK_GPU_PF_ROUTE")) != 0;
-    bool use_mm_q4k_bn64 = !getenv("INK_MM_Q4K_BN64")  || atoi(getenv("INK_MM_Q4K_BN64"))  != 0;
+    bool gpu_pf_route    = !getenv("INK_GPU_PF_ROUTE")    || atoi(getenv("INK_GPU_PF_ROUTE"))    != 0;
+    bool use_mm_q4k_bn64 = !getenv("INK_MM_Q4K_BN64")     || atoi(getenv("INK_MM_Q4K_BN64"))     != 0;
+    bool gguf_grouped_pf = !getenv("INK_GGUF_GROUPED_PF") || atoi(getenv("INK_GGUF_GROUPED_PF")) != 0;
+    bool core_pin_cache  =  getenv("INK_CORE_PIN")        && atoi(getenv("INK_CORE_PIN"))        != 0;
+    bool warmed_cache    = false;
     std::vector<id<MTLCommandBuffer>> early_cbs;
     ~Impl() {
         res = nil; moe_bank = nil; lm_buf = nil;
@@ -1813,6 +1817,7 @@ struct Engine::Impl {
         const bool attn_mix      = getenv("INK_ATTN_MIX")      && atoi(getenv("INK_ATTN_MIX"))      != 0;
         const bool core_attn_q3k = getenv("INK_CORE_ATTN_Q3K") && atoi(getenv("INK_CORE_ATTN_Q3K")) != 0;
         const bool router_q8     = getenv("INK_ROUTER_Q8")     && atoi(getenv("INK_ROUTER_Q8"))     != 0;
+        const bool fuse_qgr_gguf = !getenv("INK_FUSE_QGR") || atoi(getenv("INK_FUSE_QGR")) != 0;
         const bool ctrl_f16      = getenv("INK_CTRL_FP16")     && atoi(getenv("INK_CTRL_FP16"))     != 0;
         const bool ctrl_q8      = getenv("INK_CTRL_Q8")      && atoi(getenv("INK_CTRL_Q8"))      != 0;
         const bool ctrl_up_fp16 = getenv("INK_CTRL_UP_FP16") && atoi(getenv("INK_CTRL_UP_FP16")) != 0;
@@ -1823,7 +1828,37 @@ struct Engine::Impl {
         const ggml_type attn_target = attn_q6k ? GGML_TYPE_Q6_K : (attn_q5k ? GGML_TYPE_Q5_K : ((attn_q4k || attn_mix) ? GGML_TYPE_Q4_K : GGML_TYPE_Q4_0));
         struct Pending { uint64_t off; size_t dst; ggml_type src_t; ggml_type dst_t; size_t src_bytes; int64_t nrows, ncols; int conv; }; // conv: 0=copy, 1=f32->f16, 2=any->dst_t
         std::vector<Pending> pend;
-        for (ggml_tensor * t = ggml_get_first_tensor(meta); t; t = ggml_get_next_tensor(meta, t)) {
+        // Order [attn_q, attn_gate, attn_rel (, attn_k, attn_v)] contiguously per layer for zero-copy attn_qgr fusion!
+        std::vector<ggml_tensor *> ordered_tensors;
+        {
+            std::unordered_map<std::string, ggml_tensor *> by_name;
+            std::vector<ggml_tensor *> all_t;
+            for (ggml_tensor * t = ggml_get_first_tensor(meta); t; t = ggml_get_next_tensor(meta, t)) {
+                all_t.push_back(t);
+                by_name[t->name] = t;
+            }
+            if (fuse_qgr_gguf && (attn_q4k || attn_mix || core_attn_q3k)) {
+                std::unordered_set<std::string> placed;
+                auto push_if = [&](const std::string & nm) {
+                    auto it = by_name.find(nm);
+                    if (it != by_name.end() && placed.insert(nm).second) ordered_tensors.push_back(it->second);
+                };
+                for (int il = 0; il < N_PHYS; ++il) {
+                    const std::string p = "blk." + std::to_string(il) + ".";
+                    push_if(p + "attn_q.weight");
+                    push_if(p + "attn_gate.weight");
+                    push_if(p + "attn_rel.weight");
+                    if (L[il].swa && !(il >= CORE_START && il < CORE_END)) {
+                        push_if(p + "attn_k.weight");
+                        push_if(p + "attn_v.weight");
+                    }
+                }
+                for (ggml_tensor * t : all_t) if (!placed.count(t->name)) ordered_tensors.push_back(t);
+            } else {
+                ordered_tensors = std::move(all_t);
+            }
+        }
+        for (ggml_tensor * t : ordered_tensors) {
             const std::string name = t->name;
             const uint64_t foff = data_off + gguf_get_tensor_offset(g, gguf_find_tensor(g, t->name));
             if (name == "token_embd.weight") {
@@ -1935,6 +1970,18 @@ struct Engine::Impl {
             l.wo = get(bn(il, "attn_output.weight")); l.wgate = get(bn(il, "attn_gate.weight"));
             l.q_clip = get(bn(il, "attn_q_clip.weight")); l.sink_proj = get(bn(il, "attn_sink_proj.weight"));
             l.rel = get(bn(il, "attn_rel.weight")); l.rel_bias = get(bn(il, "attn_rel_bias.weight")); l.rel_clip = get(bn(il, "attn_rel_clip.weight"));
+            if (fuse_qgr_gguf && (l.wq.type == GGML_TYPE_Q4_K || l.wq.type == GGML_TYPE_Q3_K) &&
+                l.wgate.type == l.wq.type && l.rel.type == l.wq.type &&
+                l.wgate.off == l.wq.off + l.wq.nbytes && l.rel.off == l.wgate.off + l.wgate.nbytes) {
+                const bool has_kv = (l.swa && !(il >= CORE_START && il < CORE_END) &&
+                                     l.wk.type == l.wq.type && l.wv.type == l.wq.type &&
+                                     l.wk.off == l.rel.off + l.rel.nbytes && l.wv.off == l.wk.off + l.wk.nbytes);
+                l.attn_qgr = l.wq;
+                l.attn_qgr.name = bn(il, "attn_qgr.weight");
+                l.attn_qgr.ne[1] = has_kv ? 8576 : 6528;
+                l.attn_qgr.nbytes = ggml_row_size(l.wq.type, l.wq.ne[0]) * (size_t) l.attn_qgr.ne[1];
+                l.qgr_has_kv = has_kv;
+            }
             l.k_conv = get(bn(il, "attn_k_conv.weight")); l.v_conv = get(bn(il, "attn_v_conv.weight"));
             l.post_conv = get(bn(il, "attn_post_conv.weight")); l.ffn_post_conv = get(bn(il, "ffn_post_conv.weight"));
             if (l.swa) {
@@ -2033,7 +2080,46 @@ struct Engine::Impl {
             }
         }
         // Ensure every core group (visits >= N_PASSES) fits at least 1 full layer (128 experts) to avoid mid-layer prefill chunking/thrashing
-        if (budget >= (2048ULL << 20)) {
+        if (core_pin_cache && budget >= (3200ULL << 20)) {
+            // Core-Pin Mode: pin 100% of ALL 12 Core layers (3.10 GiB = 36/48 visits, 0 Core SSD I/O ever!)
+            std::vector<int> n_core(groups.size(), 0), n_edge(groups.size(), 0);
+            for (int il = 0; il < N_PHYS; ++il) {
+                const int gi = L[il].ex.group;
+                if (il >= CORE_START && il < CORE_END) n_core[gi]++;
+                else n_edge[gi]++;
+            }
+            size_t pin_bytes = 0;
+            for (size_t i = 0; i < groups.size(); ++i) {
+                slots[i] = n_core[i] > 0 ? (n_core[i] * N_EXPERT) : (N_USED + 1);
+                pin_bytes += (size_t) slots[i] * groups[i].stride;
+            }
+            size_t rem = budget > pin_bytes ? (budget - pin_bytes) : 0;
+            // First give shared (core+edge) groups scratch room so Prelude/Coda never evict pinned Core experts
+            for (size_t i = 0; i < groups.size() && rem > 0; ++i) {
+                if (n_core[i] > 0 && n_edge[i] > 0 && slots[i] < n_layers[i] * N_EXPERT) {
+                    const int want = std::min(N_EXPERT, n_layers[i] * N_EXPERT - slots[i]);
+                    const int add  = std::min(want, (int)(rem / groups[i].stride));
+                    slots[i] += add;
+                    rem -= (size_t) add * groups[i].stride;
+                }
+            }
+            // Distribute remaining budget across Prelude/Coda groups
+            for (int iter = 0; iter < 4 && rem > 0; ++iter) {
+                double esum = 0.0;
+                for (size_t i = 0; i < groups.size(); ++i)
+                    if (slots[i] < n_layers[i] * N_EXPERT) esum += (double) std::max(1, n_edge[i]) * groups[i].stride;
+                if (esum <= 0.0) break;
+                size_t given = 0;
+                for (size_t i = 0; i < groups.size(); ++i) {
+                    const int room = n_layers[i] * N_EXPERT - slots[i];
+                    if (room <= 0) continue;
+                    const int add = std::min(room, (int)((double) rem * (std::max(1, n_edge[i]) * groups[i].stride / esum) / groups[i].stride));
+                    if (add > 0) { slots[i] += add; given += (size_t) add * groups[i].stride; }
+                }
+                if (given == 0) break;
+                rem = rem > given ? rem - given : 0;
+            }
+        } else if (budget >= (2048ULL << 20)) {
             size_t extra_bytes = 0;
             for (size_t i = 0; i < groups.size(); ++i) {
                 if (visits[i] >= N_PASSES && slots[i] < N_EXPERT) {
@@ -2125,9 +2211,11 @@ struct Engine::Impl {
         b_ids = f(N_SLOT * N_USED);
         b_xg  = is_pack ? f(4 * N_EMBD) : f(T * N_USED * N_EMBD);
         b_gu  = is_pack ? f(16)         : f(T * N_USED * 2 * N_FF);
-        if (is_pack) {
+        b_moe_tiles = buf(16384 * 16); // up to 16384 (ex, r0, ne, pad) tiles (used by .inkpack + native GGUF grouped BN=64!)
+        if (is_pack || (!L.empty() && L[0].attn_qgr.ok())) {
             b_qgr = f(T * 8576);
-            b_moe_tiles = buf(16384 * 16); // up to 16384 (ex, r0, ne, pad) tiles
+        }
+        if (is_pack) {
             b_top_pf    = f(T * N_USED);
             b_moe_ind   = buf(64);         // 2x MTLDispatchThreadgroupsIndirectArguments (gu + dn)
         }
@@ -2176,7 +2264,7 @@ struct Engine::Impl {
             int32_t * tbl = (int32_t *) b_slot_tbl.contents;
             for (int i = 0; i < N_PHYS * N_EXPERT; ++i) tbl[i] = -1;
             init_emap_mask(pb);
-            warm_cache_from_calib();
+            if (!is_pack) warm_cache_from_calib();
         }
         if (const char * sm = getenv("INK_SKIP_MOE_MASK"))   skip_moe_mask   = strtoull(sm, nullptr, 0);
         if (const char * sv = getenv("INK_SKIP_VISIT_MASK")) skip_visit_mask = strtoull(sv, nullptr, 0);
@@ -2252,7 +2340,7 @@ struct Engine::Impl {
             const int n_core_grp = (int)(core_end - cands.begin());
             const bool use_pin = gr.n_slots >= 2 * N_EXPERT;
             const int scratch_sz = gr.n_slots >= 3 * N_EXPERT ? 2 * N_EXPERT : N_EXPERT;
-            const int keep = use_pin ? gr.n_slots - scratch_sz : 0;
+            const int keep = core_pin_cache ? std::min(n_core_grp, gr.n_slots) : (use_pin ? gr.n_slots - scratch_sz : 0);
             gr.warm_core_fill = std::min(n_core_grp, keep);
             gr.core_fill = gr.warm_core_fill;
 
@@ -2291,6 +2379,7 @@ struct Engine::Impl {
             return;
         }
         sync_slot_table();
+        warmed_cache = true;
         const double dt = now_s() - t0;
         fprintf(stderr, "ink: warmed %d/%d experts (%.1f MiB, core=%d/1536, pre/coda=%d/1536) from %s in %.2f s (%.0f MB/s)\n",
                 tot_warm, N_PHYS * N_EXPERT, tot_bytes / 1048576.0, core_warm, edge_warm,
@@ -2576,9 +2665,11 @@ struct Engine::Impl {
         }
         if (miss.empty()) return;
 
-        const bool use_pin = gr.n_slots >= 2 * N_EXPERT;
-        const int scratch_sz = gr.n_slots >= 3 * N_EXPERT ? 2 * N_EXPERT : N_EXPERT;
-        const int keep = use_pin ? gr.n_slots - scratch_sz : 0;
+        const bool use_pin = (core_pin_cache && gr.warm_core_fill > 0 && gr.warm_core_fill < gr.n_slots) || gr.n_slots >= 2 * N_EXPERT;
+        const int keep = (core_pin_cache && gr.warm_core_fill > 0 && gr.warm_core_fill < gr.n_slots)
+                       ? gr.warm_core_fill
+                       : (use_pin ? gr.n_slots - (gr.n_slots >= 3 * N_EXPERT ? 2 * N_EXPERT : N_EXPERT) : 0);
+        const int scratch_sz = std::max(1, gr.n_slots - keep);
         const bool is_core = (ip >= CORE_START && ip < CORE_END);
         int s = use_pin ? (is_core && gr.core_fill < keep ? gr.core_fill : keep + (gr.next_run % scratch_sz)) : gr.next_run;
 
@@ -2688,9 +2779,11 @@ struct Engine::Impl {
             for (size_t d = 0; d < len; d += piece) jobs.push_back({fd, off + d, std::min(piece, len - d), dst + d});
         };
         // Loop-aware prefill placement: match prefetch_contig_async's keep + scratch_sz split
-        const bool loop_pin = gr.n_slots >= 2 * N_EXPERT;
-        const int scratch_sz = gr.n_slots >= 3 * N_EXPERT ? 2 * N_EXPERT : N_EXPERT;
-        const int keep = loop_pin ? gr.n_slots - scratch_sz : 0;
+        const bool loop_pin = (core_pin_cache && gr.warm_core_fill > 0 && gr.warm_core_fill < gr.n_slots) || gr.n_slots >= 2 * N_EXPERT;
+        const int keep = (core_pin_cache && gr.warm_core_fill > 0 && gr.warm_core_fill < gr.n_slots)
+                       ? gr.warm_core_fill
+                       : (loop_pin ? gr.n_slots - (gr.n_slots >= 3 * N_EXPERT ? 2 * N_EXPERT : N_EXPERT) : 0);
+        const int scratch_sz = std::max(1, gr.n_slots - keep);
         const bool is_core = (il >= CORE_START && il < CORE_END);
         int s = loop_pin ? (is_core && gr.core_fill < keep ? gr.core_fill : keep + (gr.next_run % scratch_sz)) : gr.next_run;
         int prev_i = -1, prev_s = -1, run_i = -1, run_s = -1, run_n = 0;
@@ -4322,7 +4415,7 @@ struct Engine::Impl {
             float pop[N_EXPERT] = {};
             for (int x = 0; x < N_EXPERT; ++x) {
                 auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + x);
-                if (it != gr.slot_of.end() && gr.pending[it->second].load() == 0) pop[x] += 1000.0f; // reuse resident experts across loop passes!
+                if ((!warmed_cache || il >= N_PHYS) && it != gr.slot_of.end() && gr.pending[it->second].load() == 0) pop[x] += 1000.0f; // reuse prompt's Pass-0 experts across loop passes without biasing Pass 0!
             }
             for (int t = 0; t < T; ++t) {
                 const float * lg = (const float *) b_router.contents + (size_t) t * N_EXPERT;
@@ -4539,15 +4632,19 @@ struct Engine::Impl {
                     calib->visit_exp_prob[(size_t) il * N_EXPERT + x] += (float) psum_e;
                 }
             }
+            const bool use_grp_gu = gguf_grouped_pf && !calib &&
+                                    (gr.gu_type == GGML_TYPE_IQ2_XXS || gr.gu_type == GGML_TYPE_IQ2_XS || gr.gu_type == GGML_TYPE_IQ1_S);
+            const bool use_grp_dn = gguf_grouped_pf && !calib && (gr.dn_type == GGML_TYPE_Q2_0);
             begin();
-            {   // gather the expert inputs: xg[r] = x[src[r]]
+            if (!use_grp_gu) {
+                // gather the expert inputs: xg[r] = x[src[r]] (skipped when native grouped BN=64 gu_situ reads b_x[src] directly!)
                 struct { int32_t n, n_rows; } a = {N_EMBD, r};
                 [enc setComputePipelineState:pipe_lit("ink_gather")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_x offset:0 atIndex:1]; [enc setBuffer:b_src offset:0 atIndex:2]; [enc setBuffer:b_xg offset:0 atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(N_EMBD, r, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar();
             }
-            bar();
             // experts in chunks: pipeline SSD reads with GPU mm() inside the same layer when >= 24 experts miss!
             int n_miss = 0;
             for (int x : uniq) if (!gr.slot_of.count((int64_t) ip * N_EXPERT + x)) n_miss++;
@@ -4555,33 +4652,83 @@ struct Engine::Impl {
             const bool do_pipe = (T >= 128 && seq_prefill && !prof && !dump && !calib && uniq.size() <= (size_t) gr.n_slots && n_miss >= 24);
             const int cap = do_pipe ? pf_chunk : gr.n_slots;
             std::vector<int> layer_pins;
-            if (do_pipe) layer_pins.reserve(uniq.size());
+            if (do_pipe || uniq.size() <= (size_t) gr.n_slots) layer_pins.reserve(uniq.size());
+            struct Tile { int32_t ex, r0, ne, pad; };
+            Tile * all_tiles = (Tile *) b_moe_tiles.contents;
+            int tile_cursor = 0;
             for (size_t c0 = 0; c0 < uniq.size(); c0 += cap) {
                 const int n = (int) std::min<size_t>(cap, uniq.size() - c0);
                 std::vector<int32_t> slots(n);
-                if (c0 > 0 && !do_pipe) { end_wait(); }
+                if (c0 > 0 && !do_pipe) { end_wait(); tile_cursor = 0; }
                 if (seq_prefill) fetch_contig(ip, uniq.data() + c0, n, slots.data(), do_pipe ? &layer_pins : nullptr);
                 else             fetch(ip, uniq.data() + c0, n, slots.data());
-                if (do_pipe) layer_pins.insert(layer_pins.end(), slots.begin(), slots.end());
+                if (do_pipe || uniq.size() <= (size_t) gr.n_slots) layer_pins.insert(layer_pins.end(), slots.begin(), slots.end());
                 if (c0 > 0) begin();
-                for (int i = 0; i < n; ++i) {
-                    const int x = uniq[c0 + i], r0 = start[x], ne = (int) by[x].size();
-                    const size_t base = (size_t) slots[i] * gr.gu_bytes;
-                    mm(enc, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, base, b_xg, (size_t) r0 * N_EMBD * 4, ne, b_gu, (size_t) r0 * 2 * N_FF * 4);
+                const int tile_base = tile_cursor;
+                int n_chunk_tiles = 0;
+                if (use_grp_gu || use_grp_dn) {
+                    for (int i = 0; i < n; ++i) {
+                        const int x = uniq[c0 + i], r0 = start[x], ne = (int) by[x].size();
+                        for (int off = 0; off < ne; off += 64) {
+                            all_tiles[tile_cursor++] = {slots[i], r0 + off, std::min(64, ne - off), x};
+                            n_chunk_tiles++;
+                        }
+                    }
                 }
-                bar();
-                const int ra = start[uniq[c0]], rb = c0 + n < uniq.size() ? start[uniq[c0 + n]] : r;
-                situ(rb - ra, ra);
-                bar();
-                for (int i = 0; i < n; ++i) {
-                    const int x = uniq[c0 + i], r0 = start[x], ne = (int) by[x].size();
-                    const size_t base = (size_t) slots[i] * gr.dn_bytes;
-                    mm(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, base, b_h, (size_t) r0 * N_FF * 4, ne, b_y, (size_t) r0 * N_EMBD * 4);
+                if (use_grp_gu && n_chunk_tiles > 0) {
+                    const char * kname = gr.gu_type == GGML_TYPE_IQ2_XXS ? "ink_mm_iq2_xxs_gu_situ"
+                                       : (gr.gu_type == GGML_TYPE_IQ2_XS ? "ink_mm_iq2_xs_gu_situ" : "ink_mm_iq1_s_gu_situ");
+                    struct { int32_t ne00, n_ff; uint64_t nb01, stride; float beta, lambda; int32_t n_tiles; } ag = {
+                        N_EMBD, N_FF, ggml_row_size(gr.gu_type, N_EMBD), gr.gu_bytes, situ_beta, situ_lambda, n_chunk_tiles
+                    };
+                    [enc setComputePipelineState:pipe_lit(kname)];
+                    [enc setBytes:&ag length:sizeof(ag) atIndex:0];
+                    [enc setBuffer:gr.gu_bank offset:0 atIndex:1];
+                    [enc setBuffer:b_x offset:0 atIndex:2];
+                    [enc setBuffer:b_src offset:0 atIndex:3];
+                    [enc setBuffer:b_moe_tiles offset:(size_t) tile_base * sizeof(Tile) atIndex:4];
+                    [enc setBuffer:b_gu_sc offset:(size_t) ip * N_EXPERT * 4 atIndex:5];
+                    [enc setBuffer:b_h offset:0 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(N_FF / 32, n_chunk_tiles, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                    bar();
+                } else {
+                    for (int i = 0; i < n; ++i) {
+                        const int x = uniq[c0 + i], r0 = start[x], ne = (int) by[x].size();
+                        const size_t base = (size_t) slots[i] * gr.gu_bytes;
+                        mm(enc, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, base, b_xg, (size_t) r0 * N_EMBD * 4, ne, b_gu, (size_t) r0 * 2 * N_FF * 4);
+                    }
+                    bar();
+                    const int ra = start[uniq[c0]], rb = c0 + n < uniq.size() ? start[uniq[c0 + n]] : r;
+                    situ(rb - ra, ra);
+                    bar();
                 }
-                bar();
+                if (use_grp_dn && n_chunk_tiles > 0) {
+                    struct { int32_t ne00, ne01; uint64_t nb01, stride; int32_t n_tiles; } ad = {
+                        N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes, n_chunk_tiles
+                    };
+                    [enc setComputePipelineState:pipe_lit("ink_mm_q2_0_dn")];
+                    [enc setBytes:&ad length:sizeof(ad) atIndex:0];
+                    [enc setBuffer:gr.dn_bank offset:0 atIndex:1];
+                    [enc setBuffer:b_h offset:0 atIndex:2];
+                    [enc setBuffer:b_moe_tiles offset:(size_t) tile_base * sizeof(Tile) atIndex:3];
+                    [enc setBuffer:b_y offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N_EMBD / 64, n_chunk_tiles, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                    bar();
+                } else {
+                    for (int i = 0; i < n; ++i) {
+                        const int x = uniq[c0 + i], r0 = start[x], ne = (int) by[x].size();
+                        const size_t base = (size_t) slots[i] * gr.dn_bytes;
+                        mm(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, base, b_h, (size_t) r0 * N_FF * 4, ne, b_y, (size_t) r0 * N_EMBD * 4);
+                    }
+                    bar();
+                }
                 if (do_pipe && c0 + n < uniq.size()) commit_async();
             }
-            if (do_pipe) { cur_pins = std::move(layer_pins); cur_group = e.group; }
+            if (do_pipe || uniq.size() <= (size_t) gr.n_slots) { cur_pins = std::move(layer_pins); cur_group = e.group; }
+            if (T >= 64 && seq_prefill && !prof && !dump && !calib && prefill_cap >= N_EXPERT) {
+                const int np = next_phys(il);
+                if (np >= 0) prefetch_contig_async(np);
+            }
             if (calib) {
                 end_wait();
                 const float * bh = (const float *) b_h.contents;
@@ -6513,6 +6660,119 @@ struct Engine::Impl {
                         (long long) ne01, (long long) ne00, Tq,
                         t_gg * 1e3, gflop / t_gg, t_bn64 * 1e3, gflop / t_bn64, t_gg / t_bn64,
                         rel_q4k, bad_q4k ? "FAIL" : "OK");
+            }
+        }
+        // 7. Native GGUF Grouped BN=64 Prefill MoE GEMMs (Q2_0 dn, IQ2_XXS/IQ2_XS/IQ1_S gu_situ) vs ggml mm + ink_situ
+        if (!is_pack && !groups.empty()) {
+            struct Tile { int32_t ex, r0, ne, pad; };
+            const int Tt = 65; // tests 1 full 64-tok tile + 1 tail 1-tok tile!
+            id<MTLBuffer> xt = buf((size_t) Tt * N_EMBD * 4);
+            id<MTLBuffer> st = buf((size_t) Tt * 4);
+            id<MTLBuffer> tt = buf(16 * sizeof(Tile));
+            id<MTLBuffer> h_ref = buf((size_t) Tt * N_FF * 4);
+            id<MTLBuffer> h_got = buf((size_t) Tt * N_FF * 4);
+            id<MTLBuffer> y_ref = buf((size_t) Tt * N_EMBD * 4);
+            id<MTLBuffer> y_got = buf((size_t) Tt * N_EMBD * 4);
+            id<MTLBuffer> gu_tmp = buf((size_t) Tt * 2 * N_FF * 4);
+            id<MTLBuffer> sc_tmp = buf((size_t) Tt * 4);
+            for (int i = 0; i < Tt; ++i) {
+                memcpy((float *) xt.contents + (size_t) i * N_EMBD, x_ref.data() + (size_t)(i % 8) * N_EMBD, N_EMBD * 4);
+                ((int32_t *) st.contents)[i] = i;
+            }
+            bool tested_q2 = false;
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                const Group & gr = groups[gi];
+                int il = 0;
+                while (il < N_PHYS && L[il].ex.group != (int) gi) ++il;
+                if (il >= N_PHYS) continue;
+                int ex0 = 0; int32_t sl0 = 0;
+                fetch(il, &ex0, 1, &sl0);
+                const float gsc = L[il].ex.gu_scale[ex0];
+                for (int i = 0; i < Tt; ++i) ((float *) sc_tmp.contents)[i] = gsc;
+                Tile * tp = (Tile *) tt.contents;
+                tp[0] = {sl0, 0, 64, ex0};
+                tp[1] = {sl0, 64, 1, ex0};
+
+                if (gr.gu_type == GGML_TYPE_IQ2_XXS || gr.gu_type == GGML_TYPE_IQ2_XS || gr.gu_type == GGML_TYPE_IQ1_S) {
+                    const char * kn = gr.gu_type == GGML_TYPE_IQ2_XXS ? "ink_mm_iq2_xxs_gu_situ"
+                                    : (gr.gu_type == GGML_TYPE_IQ2_XS ? "ink_mm_iq2_xs_gu_situ" : "ink_mm_iq1_s_gu_situ");
+                    double t_gg = 0, t_gr = 0;
+                    {
+                        id<MTLCommandBuffer> c = [queue commandBuffer];
+                        id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                        for (int r = 0; r < 5; ++r) {
+                            mm(e, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, (size_t) sl0 * gr.gu_bytes, xt, 0, Tt, gu_tmp, 0);
+                            struct { int32_t n_ff, n_rows; float beta, lambda; } as = {N_FF, Tt, situ_beta, situ_lambda};
+                            [e setComputePipelineState:pipe_lit("ink_situ")];
+                            [e setBytes:&as length:sizeof(as) atIndex:0];
+                            [e setBuffer:gu_tmp offset:0 atIndex:1]; [e setBuffer:sc_tmp offset:0 atIndex:2]; [e setBuffer:h_ref offset:0 atIndex:3];
+                            [e dispatchThreads:MTLSizeMake(N_FF, Tt, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                        t_gg = (c.GPUEndTime - c.GPUStartTime) / 5;
+                    }
+                    {
+                        id<MTLCommandBuffer> c = [queue commandBuffer];
+                        id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                        struct { int32_t ne00, n_ff; uint64_t nb01, stride; float beta, lambda; int32_t n_tiles; } ag = {
+                            N_EMBD, N_FF, ggml_row_size(gr.gu_type, N_EMBD), gr.gu_bytes, situ_beta, situ_lambda, 2
+                        };
+                        for (int r = 0; r < 5; ++r) {
+                            [e setComputePipelineState:pipe_lit(kn)];
+                            [e setBytes:&ag length:sizeof(ag) atIndex:0];
+                            [e setBuffer:gr.gu_bank offset:0 atIndex:1]; [e setBuffer:xt offset:0 atIndex:2];
+                            [e setBuffer:st offset:0 atIndex:3]; [e setBuffer:tt offset:0 atIndex:4];
+                            [e setBuffer:b_gu_sc offset:(size_t) il * N_EXPERT * 4 atIndex:5]; [e setBuffer:h_got offset:0 atIndex:6];
+                            [e dispatchThreadgroups:MTLSizeMake(N_FF / 32, 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                        }
+                        [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                        t_gr = (c.GPUEndTime - c.GPUStartTime) / 5;
+                    }
+                    const float * ra = (const float *) h_ref.contents, * ga = (const float *) h_got.contents;
+                    double n0 = 0, d0 = 0;
+                    for (int i = 0; i < Tt * N_FF; ++i) { double dd = ga[i] - ra[i]; n0 += dd * dd; d0 += (double) ra[i] * ra[i]; }
+                    const double rel = sqrt(n0 / std::max(d0, 1e-30));
+                    const bool bad = rel > 2e-3;
+                    fails += bad;
+                    fprintf(stderr, "GGUF BN=64 %-8s gu_situ (T=%d): ggml %.2f ms -> grp %.2f ms (%.2fx) | rel %.2e %s\n",
+                            ggml_type_name(gr.gu_type), Tt, t_gg * 1e3, t_gr * 1e3, t_gg / t_gr, rel, bad ? "FAIL" : "OK");
+                }
+                if (gr.dn_type == GGML_TYPE_Q2_0 && !tested_q2) {
+                    tested_q2 = true;
+                    // Reuse h_ref as realistic down input
+                    double t_gg = 0, t_gr = 0;
+                    {
+                        id<MTLCommandBuffer> c = [queue commandBuffer];
+                        id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                        for (int r = 0; r < 5; ++r) mm(e, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, (size_t) sl0 * gr.dn_bytes, h_ref, 0, Tt, y_ref, 0);
+                        [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                        t_gg = (c.GPUEndTime - c.GPUStartTime) / 5;
+                    }
+                    {
+                        id<MTLCommandBuffer> c = [queue commandBuffer];
+                        id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                        struct { int32_t ne00, ne01; uint64_t nb01, stride; int32_t n_tiles; } ad = {
+                            N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes, 2
+                        };
+                        for (int r = 0; r < 5; ++r) {
+                            [e setComputePipelineState:pipe_lit("ink_mm_q2_0_dn")];
+                            [e setBytes:&ad length:sizeof(ad) atIndex:0];
+                            [e setBuffer:gr.dn_bank offset:0 atIndex:1]; [e setBuffer:h_ref offset:0 atIndex:2];
+                            [e setBuffer:tt offset:0 atIndex:3]; [e setBuffer:y_got offset:0 atIndex:4];
+                            [e dispatchThreadgroups:MTLSizeMake(N_EMBD / 64, 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                        }
+                        [e endEncoding]; [c commit]; [c waitUntilCompleted];
+                        t_gr = (c.GPUEndTime - c.GPUStartTime) / 5;
+                    }
+                    const float * ra = (const float *) y_ref.contents, * ga = (const float *) y_got.contents;
+                    double n0 = 0, d0 = 0;
+                    for (int i = 0; i < Tt * N_EMBD; ++i) { double dd = ga[i] - ra[i]; n0 += dd * dd; d0 += (double) ra[i] * ra[i]; }
+                    const double rel = sqrt(n0 / std::max(d0, 1e-30));
+                    const bool bad = rel > 2e-3;
+                    fails += bad;
+                    fprintf(stderr, "GGUF BN=64 q2_0     dn      (T=%d): ggml %.2f ms -> grp %.2f ms (%.2fx) | rel %.2e %s\n",
+                            Tt, t_gg * 1e3, t_gr * 1e3, t_gg / t_gr, rel, bad ? "FAIL" : "OK");
+                }
             }
         }
         return fails;
