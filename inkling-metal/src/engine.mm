@@ -233,8 +233,8 @@ struct Engine::Impl {
     bool shrt_ok = false;
     bool shrt_enabled = !getenv("INK_SHRT") || atoi(getenv("INK_SHRT")) != 0;
     id<MTLBuffer> b_shrt_vr = nil, b_shrt_ur = nil, b_shrt_usc = nil;
-    id<MTLBuffer> b_shrt_z = nil, b_shrt_cands = nil;
-    int shrt_rank = 0, shrt_k = 2048, shrt_ntg = 256;
+    id<MTLBuffer> b_shrt_z = nil, b_shrt_cand_sc = nil, b_shrt_cand_id = nil, b_shrt_cands = nil;
+    int shrt_rank = 0, shrt_k = 2048;
     // VCFG per-visit budgets
     bool has_vcfg = false;
     inkpack::VcfgSection vcfg = {};
@@ -243,6 +243,7 @@ struct Engine::Impl {
     ~Impl() {
         res = nil; moe_bank = nil; lm_buf = nil;
         b_shrt_vr = nil; b_shrt_ur = nil; b_shrt_usc = nil;
+        b_shrt_z = nil; b_shrt_cand_sc = nil; b_shrt_cand_id = nil; b_shrt_cands = nil;
         if (pack_mmap) { munmap(pack_mmap, pack_mmap_size); pack_mmap = nullptr; }
         if (fd_emb >= 0 && fd_emb != fd) { close(fd_emb); fd_emb = -1; }
         if (fd >= 0) { close(fd); fd = -1; }
@@ -627,59 +628,36 @@ struct Engine::Impl {
     }
 
     bool load_shrt_from_bytes(const uint8_t * data, size_t size, const char * src_label) {
-        if (size < 64) return false;
-        uint32_t mode = 0, rank = 0, def_k = 2048, nvp = 0;
-        uint64_t v_off = 0, u_off = 0, usc_off = 0;
-        const uint32_t magic = *(const uint32_t *) data;
-        if (magic == inkpack::TAG_SHRT) {
-            // ink_spec::ShrtHeader layout (standalone shrt_*.bin from ink-spec-fit)
-            const uint32_t * u32 = (const uint32_t *) data;
-            const uint64_t * u64 = (const uint64_t *)(data + 32);
-            mode    = u32[2];
-            rank    = u32[3];
-            nvp     = u32[6];
-            def_k   = u32[7];
-            v_off   = u64[0];
-            u_off   = u64[1];
-            usc_off = u64[2];
-        } else {
-            // inkpack::ShrtHeader layout (embedded section inside .inkpack)
-            inkpack::ShrtHeader sh;
-            memcpy(&sh, data, sizeof(sh));
-            mode    = sh.mode;
-            rank    = sh.rank;
-            def_k   = sh.default_K;
-            nvp     = sh.n_vocab_pad;
-            v_off   = sh.v_off;
-            u_off   = sh.u_off;
-            usc_off = sh.uscale_off;
-        }
-        if (mode != 1 || rank == 0 || (rank % 16) != 0 || rank > 128 || nvp < (uint32_t) n_vocab) {
-            fprintf(stderr, "ink: SHRT unsupported header (%s: mode=%u rank=%u nvp=%u)\n", src_label, mode, rank, nvp);
+        if (size < sizeof(inkpack::ShrtHeader)) return false;
+        inkpack::ShrtHeader sh{};
+        memcpy(&sh, data, sizeof(sh));
+        if (sh.magic != inkpack::TAG_SHRT || sh.version != 1u || sh.mode != 1u ||
+            sh.rank == 0 || (sh.rank % 16) != 0 || sh.rank > 128 || sh.n_vocab_pad < (uint32_t) n_vocab) {
+            fprintf(stderr, "ink: SHRT unsupported header (%s: magic=0x%x v=%u mode=%u rank=%u nvp=%u)\n",
+                    src_label, sh.magic, sh.version, sh.mode, sh.rank, sh.n_vocab_pad);
             return false;
         }
-        const size_t vr_bytes  = (size_t) rank * N_EMBD * 2;
-        const size_t ur_bytes  = (size_t) nvp * rank;
-        const size_t usc_bytes = (size_t) nvp * 2;
-        if (v_off + vr_bytes > size || u_off + ur_bytes > size || usc_off + usc_bytes > size) {
+        const size_t vr_bytes  = (size_t) sh.rank * N_EMBD * 2;
+        const size_t ur_bytes  = (size_t) sh.n_vocab_pad * sh.rank;
+        const size_t usc_bytes = (size_t) sh.n_vocab_pad * 2;
+        if (sh.v_off + vr_bytes > size || sh.u_off + ur_bytes > size || sh.u_sc_off + usc_bytes > size) {
             fprintf(stderr, "ink: SHRT truncated (%s)\n", src_label);
             return false;
         }
-        b_shrt_vr  = buf(vr_bytes);  memcpy(b_shrt_vr.contents,  data + v_off,   vr_bytes);
-        b_shrt_ur  = buf(ur_bytes);  memcpy(b_shrt_ur.contents,  data + u_off,   ur_bytes);
-        b_shrt_usc = buf(usc_bytes); memcpy(b_shrt_usc.contents, data + usc_off, usc_bytes);
-        shrt_rank = (int) rank;
-        shrt_ntg  = 256;
-        int want_k = getenv("INK_SHRT_K") ? atoi(getenv("INK_SHRT_K")) : (int) def_k;
-        want_k = std::max(shrt_ntg, std::min(16384, want_k));
-        int k_per_tg = std::max(1, (want_k + shrt_ntg - 1) / shrt_ntg);
-        shrt_k = shrt_ntg * k_per_tg;
-        b_shrt_z     = buf(8 * 128 * 4);
-        b_shrt_cands = buf((size_t) 8 * shrt_k * 4);
+        b_shrt_vr  = buf(vr_bytes);  memcpy(b_shrt_vr.contents,  data + sh.v_off,    vr_bytes);
+        b_shrt_ur  = buf(ur_bytes);  memcpy(b_shrt_ur.contents,  data + sh.u_off,    ur_bytes);
+        b_shrt_usc = buf(usc_bytes); memcpy(b_shrt_usc.contents, data + sh.u_sc_off, usc_bytes);
+        shrt_rank = (int) sh.rank;
+        int want_k = getenv("INK_SHRT_K") ? atoi(getenv("INK_SHRT_K")) : (int) sh.default_K;
+        shrt_k = std::max(256, std::min(16384, want_k));
+        b_shrt_z       = buf(8 * 128 * 2);
+        b_shrt_cand_sc = buf((size_t) 8 * 16384 * 4);
+        b_shrt_cand_id = buf((size_t) 8 * 16384 * 4);
+        b_shrt_cands   = buf((size_t) 8 * shrt_k * 4);
         shrt_ok = true;
         if (opt.verbose) {
-            fprintf(stderr, "ink: SHRT SVD_Q8 loaded (%s): rank=%d K=%d (%.1f MiB)\n",
-                    src_label, shrt_rank, shrt_k, (vr_bytes + ur_bytes + usc_bytes) / 1048576.0);
+            fprintf(stderr, "ink: SHRT SVD_Q8 loaded (%s): rank=%d K=%d nvp=%u (%.1f MiB)\n",
+                    src_label, shrt_rank, shrt_k, sh.n_vocab_pad, (vr_bytes + ur_bytes + usc_bytes) / 1048576.0);
         }
         return true;
     }
@@ -694,6 +672,34 @@ struct Engine::Impl {
         const bool ok = (fread(tmp.data(), 1, sz, fp) == sz);
         fclose(fp);
         return ok && load_shrt_from_bytes(tmp.data(), sz, path);
+    }
+
+    bool load_vcfg_from_bytes(const uint8_t * data, size_t size, const char * src_label) {
+        if (size < sizeof(inkpack::VcfgSection)) return false;
+        inkpack::VcfgSection vc{};
+        memcpy(&vc, data, sizeof(vc));
+        if (vc.magic != inkpack::TAG_VCFG || vc.version != 1u || vc.n_visits != N_SLOT) {
+            fprintf(stderr, "ink: VCFG unsupported header (%s: magic=0x%x v=%u n=%u)\n",
+                    src_label, vc.magic, vc.version, vc.n_visits);
+            return false;
+        }
+        vcfg = vc;
+        has_vcfg = true;
+        if (vc.flags & 1u) res_top_p = true;
+        if (opt.verbose) fprintf(stderr, "ink: VCFG per-visit budgets loaded (%s, flags=0x%x)\n", src_label, vc.flags);
+        return true;
+    }
+
+    bool load_vcfg_file(const char * path) {
+        FILE * fp = fopen(path, "rb");
+        if (!fp) { fprintf(stderr, "ink: cannot open INK_VCFG_PATH=%s\n", path); return false; }
+        fseek(fp, 0, SEEK_END);
+        const size_t sz = (size_t) ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        std::vector<uint8_t> tmp(sz);
+        const bool ok = (fread(tmp.data(), 1, sz, fp) == sz);
+        fclose(fp);
+        return ok && load_vcfg_from_bytes(tmp.data(), sz, path);
     }
 
     bool load_inkpack(std::string & err) {
@@ -822,12 +828,11 @@ struct Engine::Impl {
             if (sdir[i].tag == inkpack::TAG_SHRT && sdir[i].size >= sizeof(inkpack::ShrtHeader)) {
                 load_shrt_from_bytes(base + sdir[i].off, (size_t) sdir[i].size, "inkpack:SHRT");
             } else if (sdir[i].tag == inkpack::TAG_VCFG && sdir[i].size >= sizeof(inkpack::VcfgSection)) {
-                memcpy(&vcfg, base + sdir[i].off, sizeof(vcfg));
-                has_vcfg = true;
-                if (opt.verbose) fprintf(stderr, "ink: VCFG per-visit budgets loaded from .inkpack\n");
+                load_vcfg_from_bytes(base + sdir[i].off, (size_t) sdir[i].size, "inkpack:VCFG");
             }
         }
         if (const char * sp = getenv("INK_SHRT_PATH")) load_shrt_file(sp);
+        if (const char * vp = getenv("INK_VCFG_PATH")) load_vcfg_file(vp);
 
         if (opt.verbose) {
             fprintf(stderr, "inkpack v1 loaded in %.1f ms (ZERO SSD I/O!): res %.1f MiB + moe %.1f MiB (%d experts) + lm %.1f MiB = %.2f GiB RAM (emb %.1f MiB mmap)\n",
@@ -1052,6 +1057,7 @@ struct Engine::Impl {
         lm_buf = res;
         lm_off = output.off;
         if (const char * sp = getenv("INK_SHRT_PATH")) load_shrt_file(sp);
+        if (const char * vp = getenv("INK_VCFG_PATH")) load_vcfg_file(vp);
         if (opt.verbose) fprintf(stderr, "ink: resident weights %.1f MiB (token_embd stays on disk)\n", total / 1048576.0);
         return true;
     }
@@ -2006,6 +2012,10 @@ struct Engine::Impl {
 
     // ---------------------------------------------------------- one layer visit for T tokens at positions pos0..pos0+T-1
     void layer(int il, int ip, int T, std::vector<int> & blocks, const std::vector<int> * bank, int bank_out) {
+        if (has_vcfg && il >= 0 && il < N_SLOT && (vcfg.skip_flags[il] & 2u)) {
+            if (ip % BLOCK == 0) { blocks.push_back(arena_add(b_cur, T)); bar(); }
+            return;
+        }
         const Layer & l = L[ip];
         const bool swa = l.swa, loop = bank != nullptr;
         const int pos0 = n_past;
@@ -2796,32 +2806,45 @@ struct Engine::Impl {
         bar();
     }
 
-    // 2-Stage Activation-Weighted SVD LM-Head (T=1..8): ~0.40 ms T=1, ~0.60 ms T=4!
+    // 2-Stage Activation-Weighted SVD LM-Head (T=1..8): strided 512B-coalesced Stage-1 + 1024-bin exact global top-K!
     void dispatch_shrt_lm(id<MTLComputeCommandEncoder> e, id<MTLBuffer> xb, size_t xoff, int T, id<MTLBuffer> dst_logits) {
+        // Stage 0: z[T, R] = x[T, D] @ V_R^T
         {
-            struct { int32_t ne00, rank, T; } a = {N_EMBD, shrt_rank, T};
-            [e setComputePipelineState:pipe_lit("ink_shrt_stage1_f16")];
+            struct { int32_t D, R, T; } a = {N_EMBD, shrt_rank, T};
+            [e setComputePipelineState:pipe_lit("ink_lm_svd_proj")];
             [e setBytes:&a length:sizeof(a) atIndex:0];
             [e setBuffer:b_shrt_vr offset:0 atIndex:1];
             [e setBuffer:xb offset:xoff atIndex:2];
             [e setBuffer:b_shrt_z offset:0 atIndex:3];
-            [e dispatchThreadgroups:MTLSizeMake(shrt_rank, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [e dispatchThreadgroups:MTLSizeMake((shrt_rank + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         }
         if (use_concurrent && e == enc) bar();
+        // Stage 1: strided U_R @ z -> approx softcapped logits + 16384 distinct candidates/token (reads U_R ONCE per 4 tokens!)
         {
-            struct { int32_t n_vocab, n_vocab_pad, rank, n_tg, k_per_tg; float softcap; } a = {
-                n_vocab, n_vocab_pad, shrt_rank, shrt_ntg, shrt_k / shrt_ntg, softcap
-            };
-            [e setComputePipelineState:pipe_lit("ink_shrt_stage1_u8_topk")];
+            struct { int32_t R, V, V_pad, T; float softcap; } a = {shrt_rank, n_vocab, n_vocab_pad, T, softcap};
+            [e setComputePipelineState:pipe_lit(T == 1 ? "ink_lm_svd_stage1_q8_t1" : "ink_lm_svd_stage1_q8_batch")];
             [e setBytes:&a length:sizeof(a) atIndex:0];
             [e setBuffer:b_shrt_ur offset:0 atIndex:1];
             [e setBuffer:b_shrt_usc offset:0 atIndex:2];
             [e setBuffer:b_shrt_z offset:0 atIndex:3];
             [e setBuffer:dst_logits offset:0 atIndex:4];
-            [e setBuffer:b_shrt_cands offset:0 atIndex:5];
-            [e dispatchThreadgroups:MTLSizeMake(shrt_ntg, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [e setBuffer:b_shrt_cand_sc offset:0 atIndex:5];
+            [e setBuffer:b_shrt_cand_id offset:0 atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake(256, T == 1 ? 1 : (T + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         }
         if (use_concurrent && e == enc) bar();
+        // Stage 1.5: 1024-bin histogram exact global top-K compaction (16384 -> shrt_k)
+        {
+            struct { int32_t n_cand, K, T; } a = {16384, shrt_k, T};
+            [e setComputePipelineState:pipe_lit("ink_lm_shortlist_select")];
+            [e setBytes:&a length:sizeof(a) atIndex:0];
+            [e setBuffer:b_shrt_cand_sc offset:0 atIndex:1];
+            [e setBuffer:b_shrt_cand_id offset:0 atIndex:2];
+            [e setBuffer:b_shrt_cands offset:0 atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(1, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        if (use_concurrent && e == enc) bar();
+        // Stage 2: Exact indexed Q3_K + softcap on ONLY top-K candidate rows
         {
             struct { int32_t ne00, K, n_vocab_pad; uint64_t nb01; float softcap; } a = {
                 N_EMBD, shrt_k, n_vocab_pad, ggml_row_size(output.type, N_EMBD), softcap
@@ -2832,7 +2855,7 @@ struct Engine::Impl {
             [e setBuffer:xb offset:xoff atIndex:2];
             [e setBuffer:b_shrt_cands offset:0 atIndex:3];
             [e setBuffer:dst_logits offset:0 atIndex:4];
-            [e dispatchThreadgroups:MTLSizeMake((shrt_k + 7) / 8, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            [e dispatchThreadgroups:MTLSizeMake((shrt_k + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
         }
     }
     void moe_gpu(const Layer & l, int il, int ip) {
@@ -4855,12 +4878,14 @@ struct Engine::Impl {
             bool temp_shrt = false;
             if (!shrt_ok) {
                 // Allocate synthetic R=64 SHRT buffers to verify & benchmark kernels even without INK_SHRT_PATH
-                shrt_rank = 64; shrt_ntg = 256; shrt_k = 2048;
-                b_shrt_vr    = buf((size_t) shrt_rank * N_EMBD * 2);
-                b_shrt_ur    = buf((size_t) n_vocab_pad * shrt_rank);
-                b_shrt_usc   = buf((size_t) n_vocab_pad * 2);
-                b_shrt_z     = buf(8 * 128 * 4);
-                b_shrt_cands = buf((size_t) 8 * shrt_k * 4);
+                shrt_rank = 64; shrt_k = 2048;
+                b_shrt_vr      = buf((size_t) shrt_rank * N_EMBD * 2);
+                b_shrt_ur      = buf((size_t) n_vocab_pad * shrt_rank);
+                b_shrt_usc     = buf((size_t) n_vocab_pad * 2);
+                b_shrt_z       = buf(8 * 128 * 2);
+                b_shrt_cand_sc = buf((size_t) 8 * 16384 * 4);
+                b_shrt_cand_id = buf((size_t) 8 * 16384 * 4);
+                b_shrt_cands   = buf((size_t) 8 * shrt_k * 4);
                 uint16_t * vr = (uint16_t *) b_shrt_vr.contents;
                 for (int i = 0; i < shrt_rank * N_EMBD; ++i) vr[i] = inkpack::f32_to_fp16_bits(randf() * 0.05f);
                 int8_t * ur = (int8_t *) b_shrt_ur.contents;
@@ -4920,7 +4945,7 @@ struct Engine::Impl {
                 fprintf(stderr, "SHRT LM R=%d K=%d T=%d: full Q3_K %5.2f ms -> SHRT %5.2f ms (%.2fx!) | indexed rel %.2e %s\n",
                         shrt_rank, shrt_k, T, t_full * 1e3, t_shrt * 1e3, t_full / t_shrt, rel_c, bad_s ? "FAIL" : "OK");
             }
-            if (temp_shrt) { b_shrt_vr = nil; b_shrt_ur = nil; b_shrt_usc = nil; b_shrt_z = nil; b_shrt_cands = nil; shrt_rank = 0; }
+            if (temp_shrt) { b_shrt_vr = nil; b_shrt_ur = nil; b_shrt_usc = nil; b_shrt_z = nil; b_shrt_cand_sc = nil; b_shrt_cand_id = nil; b_shrt_cands = nil; shrt_rank = 0; }
         }
         return fails;
     }
