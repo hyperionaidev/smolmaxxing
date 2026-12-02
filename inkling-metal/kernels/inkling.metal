@@ -4256,16 +4256,16 @@ inline void ink_mm_q2l_gu_situ_impl(
         device const int32_t *      src,
         device const ink_moe_tile * tiles,
         device float *              hh,
+        threadgroup float4 *        sh_g_raw,
+        threadgroup float4 *        sh_u_raw,
+        threadgroup float4 *        sh_x_raw,
+        threadgroup int32_t *       sh_src,
         uint2  tgpig,
         ushort tiisg,
         ushort sgitg) {
-    threadgroup float4  sh_g_raw[32 * 8]; // 4096 B, 16B-aligned (aliased to sh_fg[4*256] in epilogue)
-    threadgroup float4  sh_u_raw[32 * 8]; // 4096 B, 16B-aligned (aliased to sh_fu[4*256] in epilogue)
-    threadgroup float4  sh_x_raw[32 * 8]; // 4096 B, 16B-aligned
     threadgroup half *  sh_g = (threadgroup half *) sh_g_raw;
     threadgroup half *  sh_u = (threadgroup half *) sh_u_raw;
     threadgroup half *  sh_x = (threadgroup half *) sh_x_raw;
-    threadgroup int32_t sh_src[32];
 
     const int m0 = (int) tgpig.x * 32;
     const ink_moe_tile tile = tiles[tgpig.y];
@@ -4398,7 +4398,11 @@ kernel void ink_mm_q2l64_gu_situ(
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    ink_mm_q2l_gu_situ_impl<false>(a, bank, X, src, tiles, hh, tgpig, tiisg, sgitg);
+    threadgroup float4  sh_g_raw[32 * 8];
+    threadgroup float4  sh_u_raw[32 * 8];
+    threadgroup float4  sh_x_raw[32 * 8];
+    threadgroup int32_t sh_src[32];
+    ink_mm_q2l_gu_situ_impl<false>(a, bank, X, src, tiles, hh, sh_g_raw, sh_u_raw, sh_x_raw, sh_src, tgpig, tiisg, sgitg);
 }
 
 kernel void ink_mm_q2l128_gu_situ(
@@ -4411,7 +4415,11 @@ kernel void ink_mm_q2l128_gu_situ(
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    ink_mm_q2l_gu_situ_impl<true>(a, bank, X, src, tiles, hh, tgpig, tiisg, sgitg);
+    threadgroup float4  sh_g_raw[32 * 8];
+    threadgroup float4  sh_u_raw[32 * 8];
+    threadgroup float4  sh_x_raw[32 * 8];
+    threadgroup int32_t sh_src[32];
+    ink_mm_q2l_gu_situ_impl<true>(a, bank, X, src, tiles, hh, sh_g_raw, sh_u_raw, sh_x_raw, sh_src, tgpig, tiisg, sgitg);
 }
 
 struct ink_mm_q2l_dn_args {
@@ -4430,11 +4438,11 @@ inline void ink_mm_q2l_dn_impl(
         device const float *        hh,
         device const ink_moe_tile * tiles,
         device float *              out,
+        threadgroup float4 *        sh_w_raw,
+        threadgroup float4 *        sh_x_raw,
         uint2  tgpig,
         ushort tiisg,
         ushort sgitg) {
-    threadgroup float4 sh_w_raw[64 * 8]; // 8192 B, 16B-aligned (aliased to 4 SGs x 512 FP32 in tail epilogue)
-    threadgroup float4 sh_x_raw[32 * 8]; // 4096 B, 16B-aligned
     threadgroup half * sh_w = (threadgroup half *) sh_w_raw;
     threadgroup half * sh_x = (threadgroup half *) sh_x_raw;
 
@@ -4544,7 +4552,9 @@ kernel void ink_mm_q2l64_dn(
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    ink_mm_q2l_dn_impl<false>(a, bank, hh, tiles, out, tgpig, tiisg, sgitg);
+    threadgroup float4 sh_w_raw[64 * 8];
+    threadgroup float4 sh_x_raw[32 * 8];
+    ink_mm_q2l_dn_impl<false>(a, bank, hh, tiles, out, sh_w_raw, sh_x_raw, tgpig, tiisg, sgitg);
 }
 
 kernel void ink_mm_q2l128_dn(
@@ -4556,7 +4566,9 @@ kernel void ink_mm_q2l128_dn(
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    ink_mm_q2l_dn_impl<true>(a, bank, hh, tiles, out, tgpig, tiisg, sgitg);
+    threadgroup float4 sh_w_raw[64 * 8];
+    threadgroup float4 sh_x_raw[32 * 8];
+    ink_mm_q2l_dn_impl<true>(a, bank, hh, tiles, out, sh_w_raw, sh_x_raw, tgpig, tiisg, sgitg);
 }
 
 // ---------------------------------------------------------------- Zero-LUT INK_Q2L Decode T=1 MoE Kernels

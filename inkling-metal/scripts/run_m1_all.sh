@@ -10,7 +10,7 @@ cd "$ROOT"
 LLAMA="${LLAMA_DIR:-$HOME/inference-hillclimb/src/llama.cpp}"
 MODELS="$HOME/inference-hillclimb/inkling-2-mini/models"
 MODEL="$MODELS/Mainline_Support/Inkling-2-Mini-UD-IQ1_S.gguf"
-DSPARK="$MODELS/dspark-Inkling-2-Mini-Q8_0.gguf"
+DSPARK="$MODELS/Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf"
 GOLDEN="$ROOT/golden/logits_heldout.bin"
 PACK="$MODELS/inkling-v1-1400.inkpack"
 SHRT="$MODELS/shrt_wsvd.bin"
@@ -37,10 +37,11 @@ df -h "$HOME" /tmp
 cmake -B build -DLLAMA_DIR="$LLAMA"
 cmake --build build -j4 --target ink-check ink-repack ink-tok ink-spec-fit
 
-echo "--- inkling2-loop.cpp DSpark tap audit ---"
-if [ -f "$LLAMA/src/models/inkling2-loop.cpp" ]; then
-  grep -n -C 4 "extract\|output_layer\|target_layer\|cb(" "$LLAMA/src/models/inkling2-loop.cpp" | head -n 45 || true
-fi
+echo "--- inkling model DSpark tap audit ---"
+ls "$LLAMA/src/models/"*ink* 2>/dev/null || true
+for mf in "$LLAMA/src/models/"*ink*; do
+  [ -f "$mf" ] && grep -n -C 4 "extract\|output_layer\|target_layer\|dflash\|cb(" "$mf" | head -n 45 || true
+done
 
 echo "=================================================================="
 echo "STAGE 1: Calibration (calib_2048.bin), Inspect, & .inkpack v1 Pack"
