@@ -68,9 +68,9 @@ BASE_ENV=(
 )
 
 echo "=================================================================="
-echo "STAGE 1: Selftest (SHRT 4-stage + Zero-Spill BN=32 Q2L & GGUF MoE)"
+echo "STAGE 1: Selftest (SHRT 4-stage + DSpark split/inject + Zero-Spill BN=32)"
 echo "=================================================================="
-env "${BASE_ENV[@]}" INK_UB=512 INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 \
+env "${BASE_ENV[@]}" INK_UB=512 INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 INK_DSPARK_MODEL="$DSPARK" \
   ./build/ink-check selftest "$MODEL" "$GOLDEN"
 
 echo "=================================================================="
@@ -81,19 +81,19 @@ env "${BASE_ENV[@]}" INK_UB=256 INK_PREFILL_CAP=48 INK_CORE_PIN=1 INK_WARM_CALIB
   INK_VCFG_PATH="$WORK/vcfg_mild.bin" INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 INK_SHRT_DRAFT_ONLY=1 \
   ./build/ink-check pqual "$MODEL" "$GOLDEN"
 
-echo "--- (2) Clamped SHRT target (K=1024) + CORE_PIN + WARM_CALIB + vcfg_mild ---"
+echo "--- (2) Tail-damped SHRT target (K=1024, damp=4.0) + CORE_PIN + WARM_CALIB + vcfg_qual ---"
+env "${BASE_ENV[@]}" INK_UB=256 INK_PREFILL_CAP=48 INK_CORE_PIN=1 INK_WARM_CALIB="$CALIB" \
+  INK_VCFG_PATH="$WORK/vcfg_qual.bin" INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 \
+  ./build/ink-check pqual "$MODEL" "$GOLDEN"
+
+echo "--- (3) Tail-damped SHRT target (K=1024, damp=4.0) + CORE_PIN + WARM_CALIB + vcfg_mild ---"
 env "${BASE_ENV[@]}" INK_UB=256 INK_PREFILL_CAP=48 INK_CORE_PIN=1 INK_WARM_CALIB="$CALIB" \
   INK_VCFG_PATH="$WORK/vcfg_mild.bin" INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 \
   ./build/ink-check pqual "$MODEL" "$GOLDEN"
 
-echo "--- (3) Clamped SHRT target (K=1024) + CORE_PIN + WARM_CALIB + vcfg_fast ---"
+echo "--- (4) Tail-damped SHRT target (K=1024, damp=4.0) + CORE_PIN + WARM_CALIB + vcfg_fast ---"
 env "${BASE_ENV[@]}" INK_UB=256 INK_PREFILL_CAP=48 INK_CORE_PIN=1 INK_WARM_CALIB="$CALIB" \
   INK_VCFG_PATH="$WORK/vcfg_fast.bin" INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 \
-  ./build/ink-check pqual "$MODEL" "$GOLDEN"
-
-echo "--- (4) + INK_CORE_ATTN_Q3K=1 + vcfg_mild + DRAFT_ONLY ---"
-env "${BASE_ENV[@]}" INK_UB=256 INK_PREFILL_CAP=48 INK_CORE_PIN=1 INK_WARM_CALIB="$CALIB" \
-  INK_CORE_ATTN_Q3K=1 INK_VCFG_PATH="$WORK/vcfg_mild.bin" INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 INK_SHRT_DRAFT_ONLY=1 \
   ./build/ink-check pqual "$MODEL" "$GOLDEN"
 
 echo "=================================================================="
@@ -134,15 +134,17 @@ if [ -f "$DSPARK" ]; then
     INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 INK_SHRT_DRAFT_ONLY=1 INK_CPU_LM_PCT=50 INK_DSPARK_MODEL="$DSPARK" \
     ./build/ink-check spec "$MODEL" "$GOLDEN"
 
-  for K in 3 4 5; do
-    echo "--- (2) Pure prose DSpark (128 tok, K=$K, INK_DSPARK_ONLY=1, DRAFT_ONLY + CPU_LM_PCT=50) ---"
-    env "${BASE_ENV[@]}" INK_UB=256 INK_DECODE=128 INK_DRAFT_K=$K INK_DSPARK_ONLY=1 \
-      INK_CORE_PIN=1 INK_WARM_CALIB="$CALIB" INK_VCFG_PATH="$WORK/vcfg_mild.bin" \
-      INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 INK_SHRT_DRAFT_ONLY=1 INK_CPU_LM_PCT=50 INK_DSPARK_MODEL="$DSPARK" \
-      ./build/ink-check spec "$MODEL" "$GOLDEN"
+  for DS_SH in 1 0; do
+    for K in 3 4 5; do
+      echo "--- (2) Pure prose DSpark (128 tok, K=$K, DS_SHRT=$DS_SH, INK_DSPARK_ONLY=1, DRAFT_ONLY + CPU_LM_PCT=50) ---"
+      env "${BASE_ENV[@]}" INK_UB=256 INK_DECODE=128 INK_DRAFT_K=$K INK_DSPARK_ONLY=1 INK_DSPARK_SHRT=$DS_SH \
+        INK_CORE_PIN=1 INK_WARM_CALIB="$CALIB" INK_VCFG_PATH="$WORK/vcfg_mild.bin" \
+        INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 INK_SHRT_DRAFT_ONLY=1 INK_CPU_LM_PCT=50 INK_DSPARK_MODEL="$DSPARK" \
+        ./build/ink-check spec "$MODEL" "$GOLDEN"
+    done
   done
 
-  echo "--- (3) Pure prose DSpark (128 tok, K=4, INK_DSPARK_ONLY=1, Clamped SHRT target) ---"
+  echo "--- (3) Pure prose DSpark (128 tok, K=4, INK_DSPARK_ONLY=1, Tail-damped SHRT target) ---"
   env "${BASE_ENV[@]}" INK_UB=256 INK_DECODE=128 INK_DRAFT_K=4 INK_DSPARK_ONLY=1 \
     INK_CORE_PIN=1 INK_WARM_CALIB="$CALIB" INK_VCFG_PATH="$WORK/vcfg_mild.bin" \
     INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 INK_DSPARK_MODEL="$DSPARK" \
@@ -154,7 +156,7 @@ if [ -f "$DSPARK" ]; then
     INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 INK_SHRT_DRAFT_ONLY=1 INK_CPU_LM_PCT=50 INK_DSPARK_MODEL="$DSPARK" \
     ./build/ink-check spec "$MODEL" "$GOLDEN"
 
-  echo "--- (5) Combined Suffix + DSpark (256 tok, K=5, Clamped SHRT target) ---"
+  echo "--- (5) Combined Suffix + DSpark (256 tok, K=5, Tail-damped SHRT target) ---"
   env "${BASE_ENV[@]}" INK_UB=256 INK_DECODE=256 INK_DRAFT_K=5 \
     INK_CORE_PIN=1 INK_WARM_CALIB="$CALIB" INK_VCFG_PATH="$WORK/vcfg_mild.bin" \
     INK_SHRT_PATH="$SHRT" INK_SHRT_K=1024 INK_DSPARK_MODEL="$DSPARK" \
