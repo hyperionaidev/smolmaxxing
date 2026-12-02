@@ -20,7 +20,7 @@ DSPARK_DEFAULT="$MODELS/Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8080}"
 ALIAS="${ALIAS:-inkling-2-mini}"
-MAX_CTX="${MAX_CTX:-4096}"
+MAX_CTX="${MAX_CTX:-16384}"
 
 if [ ! -x "$ROOT/build/ink-server" ] || [ "${INK_REBUILD:-0}" = "1" ]; then
   echo "[serve_inkling_metal] building ink-server..."

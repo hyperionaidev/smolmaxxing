@@ -13,6 +13,7 @@
 
 #include "chat.h"
 #include "common.h"
+#include "json.h"
 #include "llama.h"
 
 #include <arpa/inet.h>
@@ -35,6 +36,7 @@
 #include <map>
 #include <mutex>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -727,9 +729,17 @@ struct ChatMessage {
 struct ChatCompletionRequest {
     std::string model;
     std::vector<ChatMessage> messages;
-    bool   stream        = false;
-    bool   include_usage = false;
-    int    max_tokens    = 512;
+    std::vector<common_chat_msg>  oai_messages;
+    std::vector<common_chat_tool> oai_tools;
+    common_chat_tool_choice       tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    bool   parallel_tool_calls = true;
+    bool   has_oai_parsed      = false;
+    bool   stream              = false;
+    bool   include_usage       = false;
+    int    max_tokens          = 8192;
+    std::string reasoning_effort;       // empty = derive from model alias
+    bool   enable_thinking     = true;
+    bool   separate_reasoning  = true;
     SampleConfig sample;
     std::vector<std::string> stop;
 };
@@ -742,7 +752,7 @@ struct ServerConfig {
     std::string alias         = "inkling-2-mini";
     std::string shader_dir    = INK_SHADER_DIR;
     std::string chat_template;
-    int         max_ctx       = 4096;
+    int         max_ctx       = 16384;
     int         ubatch        = 256;
     size_t      cache_mib     = 2048;
     int         io_threads    = 12;
@@ -761,29 +771,8 @@ struct ServerState {
     std::vector<int32_t> cached_tokens; // exact tokens currently resident in eng's KV/conv cache
     int64_t created_ts = 0;
 
-    std::string format_chat_prompt(const std::vector<ChatMessage> & messages) const {
-        // 1. Primary: full Jinja2 template via llama-common (identical to tools/golden.cpp)
-        if (chat_tmpls) {
-            try {
-                common_chat_templates_inputs in;
-                in.messages.reserve(messages.size());
-                for (const auto & m : messages) {
-                    common_chat_msg cm;
-                    cm.role = m.role;
-                    cm.content = m.content;
-                    in.messages.push_back(std::move(cm));
-                }
-                in.add_generation_prompt = true;
-                std::string s = chat_prompt_to_string(common_chat_templates_apply(chat_tmpls.get(), in).prompt, 0);
-                if (!s.empty()) return s;
-            } catch (const std::exception & e) {
-                fprintf(stderr, "[ink-server] common_chat_templates_apply warning: %s (falling back)\n", e.what());
-            } catch (...) {
-                fprintf(stderr, "[ink-server] common_chat_templates_apply unknown exception (falling back)\n");
-            }
-        }
-
-        // 2. Fallback: GGUF native llama_model_chat_template() via llama_chat_apply_template()
+    std::string format_chat_prompt_fallback(const std::vector<ChatMessage> & messages) const {
+        // 1. Fallback: GGUF native llama_model_chat_template() via llama_chat_apply_template()
         const char * tmpl = cfg.chat_template.empty() ? raw_chat_tmpl : cfg.chat_template.c_str();
         if (tmpl && tmpl[0] != '\0') {
             std::vector<llama_chat_message> c_msgs;
@@ -802,7 +791,7 @@ struct ServerState {
             }
         }
 
-        // 3. Final fallback if GGUF template is missing or unrecognized: ChatML
+        // 2. Final fallback if GGUF template is missing or unrecognized: ChatML
         std::string out;
         for (const auto & m : messages) {
             out += "<|im_start|>";
@@ -831,14 +820,14 @@ struct ServerState {
         return std::vector<int32_t>(toks.begin(), toks.end());
     }
 
-    std::string token_to_piece(int32_t tok) const {
+    std::string token_to_piece(int32_t tok, bool special = false) const {
         char stack_buf[64];
-        int32_t n = llama_token_to_piece(vocab, (llama_token) tok, stack_buf, (int32_t) sizeof(stack_buf), 0, false);
+        int32_t n = llama_token_to_piece(vocab, (llama_token) tok, stack_buf, (int32_t) sizeof(stack_buf), 0, special);
         if (n >= 0) {
             return std::string(stack_buf, (size_t) n);
         }
         std::string big((size_t)(-n), '\0');
-        int32_t n2 = llama_token_to_piece(vocab, (llama_token) tok, &big[0], (int32_t) big.size(), 0, false);
+        int32_t n2 = llama_token_to_piece(vocab, (llama_token) tok, &big[0], (int32_t) big.size(), 0, special);
         if (n2 < 0) return {};
         big.resize((size_t) n2);
         return big;
@@ -868,6 +857,8 @@ static bool parse_chat_request(const std::string & body, const ServerConfig & cf
         req.max_tokens = (int) mt->num;
     } else if (const JsonValue * mct = root.get("max_completion_tokens"); mct && mct->is_number()) {
         req.max_tokens = (int) mct->num;
+    } else {
+        req.max_tokens = std::min(8192, std::max(1024, cfg.max_ctx - 512));
     }
     req.max_tokens = std::max(1, std::min(req.max_tokens, cfg.max_ctx));
 
@@ -887,6 +878,45 @@ static bool parse_chat_request(const std::string & body, const ServerConfig & cf
     }
     if (const JsonValue * sd = root.get("seed"); sd && sd->is_number()) {
         req.sample.seed = (int64_t) sd->num;
+    }
+    if (const JsonValue * ptc = root.get("parallel_tool_calls"); ptc && ptc->is_bool()) {
+        req.parallel_tool_calls = ptc->b;
+    }
+
+    // Reasoning effort & thinking toggle:
+    //   - Model alias shortcuts: "*-nothink" -> 0.0, "*-high" -> 0.9, default -> 0.7 (medium)
+    //   - Explicit request "reasoning_effort" or "reasoning": {"effort": "..."} overrides alias
+    if (req.model.size() >= 8 && req.model.compare(req.model.size() - 8, 8, "-nothink") == 0) {
+        req.reasoning_effort = "0.0";
+        req.enable_thinking = false;
+    } else if (req.model.size() >= 5 && req.model.compare(req.model.size() - 5, 5, "-high") == 0) {
+        req.reasoning_effort = "0.9";
+        req.enable_thinking = true;
+    } else {
+        req.reasoning_effort = "0.7";
+        req.enable_thinking = true;
+    }
+    auto apply_effort = [&](const JsonValue * ev) {
+        if (!ev) return;
+        if (ev->is_string() && !ev->str.empty()) {
+            req.reasoning_effort = "\"" + json_escape(ev->str) + "\"";
+            if (ev->str == "none" || ev->str == "0" || ev->str == "0.0") req.enable_thinking = false;
+            else req.enable_thinking = true;
+        } else if (ev->is_number()) {
+            double v = std::max(0.0, std::min(0.99, ev->num));
+            char b[32];
+            snprintf(b, sizeof(b), "%.2f", v);
+            req.reasoning_effort = b;
+            req.enable_thinking = (v > 0.0);
+        }
+    };
+    apply_effort(root.get("reasoning_effort"));
+    if (const JsonValue * rv = root.get("reasoning"); rv && rv->is_object()) {
+        apply_effort(rv->get("effort"));
+    }
+    if (const JsonValue * et = root.get("enable_thinking"); et && et->is_bool()) {
+        req.enable_thinking = et->b;
+        if (!et->b) req.reasoning_effort = "0.0";
     }
 
     if (const JsonValue * st = root.get("stop")) {
@@ -915,7 +945,6 @@ static bool parse_chat_request(const std::string & body, const ServerConfig & cf
             if (cv->is_string()) {
                 m.content = cv->str;
             } else if (cv->is_array()) {
-                // OpenAI multi-part content: [{"type":"text","text":"..."}]
                 for (const auto & part : cv->arr) {
                     if (!part.is_object()) continue;
                     const JsonValue * tv = part.get("text");
@@ -928,7 +957,36 @@ static bool parse_chat_request(const std::string & body, const ServerConfig & cf
         }
         req.messages.push_back(std::move(m));
     }
+
+    // Parse full OpenAI messages (with tool_calls, role=tool, reasoning_content) + tools via llama-common
+    try {
+        common_json cj = common_json::parse(body);
+        if (cj.is_object() && cj.contains("messages") && cj.at("messages").is_array()) {
+            req.oai_messages = common_chat_msgs_parse_oaicompat(cj.at("messages"));
+            if (cj.contains("tools") && cj.at("tools").is_array() && !cj.at("tools").empty()) {
+                req.oai_tools = common_chat_tools_parse_oaicompat(cj.at("tools"));
+                if (cj.contains("tool_choice") && !cj.at("tool_choice").is_null()) {
+                    req.tool_choice = common_chat_tool_choice_parse_oaicompat(cj.at("tool_choice"), req.oai_tools);
+                }
+            }
+            req.has_oai_parsed = true;
+        }
+    } catch (const std::exception & e) {
+        fprintf(stderr, "[ink-server] common_chat_parse_oaicompat warning: %s (using basic messages)\n", e.what());
+    }
     return true;
+}
+
+static std::string build_tool_call_delta_json(size_t index, const common_chat_tool_call & tc, bool include_header) {
+    std::string out = "{\"tool_calls\":[{\"index\":" + std::to_string(index);
+    if (include_header) {
+        out += ",\"id\":\"" + json_escape(tc.id) + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+               json_escape(tc.name) + "\",\"arguments\":\"" + json_escape(tc.arguments) + "\"}";
+    } else {
+        out += ",\"function\":{\"arguments\":\"" + json_escape(tc.arguments) + "\"}";
+    }
+    out += "}]}";
+    return out;
 }
 
 // ============================================================================
@@ -943,7 +1001,54 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         return;
     }
 
-    const std::string prompt_text = st.format_chat_prompt(req.messages);
+    // Build common_chat_session (parses native Inkling <|content_thinking|>, <|content_text|>,
+    // and <|content_invoke_tool_json|> tool calls via llama.cpp's parsers/inkling.cpp!)
+    bool use_chat_session = false;
+    common_chat_session chat_session;
+    std::string prompt_text;
+    if (st.chat_tmpls) {
+        try {
+            common_chat_templates_inputs in;
+            if (req.has_oai_parsed && !req.oai_messages.empty()) {
+                in.messages = req.oai_messages;
+            } else {
+                in.messages.reserve(req.messages.size());
+                for (const auto & m : req.messages) {
+                    common_chat_msg cm;
+                    cm.role = m.role;
+                    cm.content = m.content;
+                    in.messages.push_back(std::move(cm));
+                }
+            }
+            in.tools = req.oai_tools;
+            in.tool_choice = req.tool_choice;
+            in.parallel_tool_calls = req.parallel_tool_calls;
+            in.add_generation_prompt = true;
+            in.use_jinja = true;
+            in.enable_thinking = req.enable_thinking;
+            in.reasoning_format = req.separate_reasoning ? COMMON_REASONING_FORMAT_DEEPSEEK : COMMON_REASONING_FORMAT_NONE;
+            if (!req.reasoning_effort.empty()) {
+                in.chat_template_kwargs["reasoning_effort"] = req.reasoning_effort;
+            }
+
+            chat_session = common_chat_session(st.chat_tmpls.get(), st.vocab, in);
+            prompt_text = chat_prompt_to_string(chat_session.prompt(), 0);
+            if (!prompt_text.empty()) {
+                use_chat_session = true;
+                for (const auto & s : chat_session.additional_stops()) {
+                    if (!s.empty()) req.stop.push_back(s);
+                }
+            }
+        } catch (const std::exception & e) {
+            fprintf(stderr, "[ink-server] common_chat_session init warning: %s (falling back)\n", e.what());
+        } catch (...) {
+            fprintf(stderr, "[ink-server] common_chat_session init unknown exception (falling back)\n");
+        }
+    }
+    if (!use_chat_session) {
+        prompt_text = st.format_chat_prompt_fallback(req.messages);
+    }
+
     const std::vector<int32_t> prompt_tokens = st.tokenize_prompt(prompt_text);
     if (prompt_tokens.empty()) {
         send_error_json(client_fd, 400, "Bad Request", "prompt tokenized to 0 tokens");
@@ -960,7 +1065,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
     const uint64_t seq = ++g_req_seq;
     const int64_t created = (int64_t) std::time(nullptr);
     const std::string req_id = "chatcmpl-" + std::to_string(created) + "-" + std::to_string(seq);
-    const std::string resp_model = st.cfg.alias;
+    const std::string resp_model = req.model.empty() ? st.cfg.alias : req.model;
 
     // Serialize engine access under one mutex + fresh ObjC autorelease pool per request
     std::lock_guard<std::mutex> lock(st.infer_mu);
@@ -1009,7 +1114,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
         if (req.stream) {
             if (!send_sse_headers(client_fd)) return;
-            if (!send_sse_chunk("{\"role\":\"assistant\",\"content\":\"\"}", nullptr)) return;
+            if (!send_sse_chunk("{\"role\":\"assistant\"}", nullptr)) return;
         }
 
         std::mt19937_64 rng;
@@ -1027,8 +1132,81 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         std::string pending_utf8;
         std::string hold_buf;
         std::string full_content;
+        std::string raw_tail_check; // checks stop strings in session mode
         std::string finish_reason = "length";
         int completion_tokens = 0;
+
+        // Streaming state for common_chat_session (reasoning_content + content + tool_calls)
+        common_chat_msg chat_msg = use_chat_session ? chat_session.msg() : common_chat_msg{};
+        std::vector<std::string> generated_tc_ids;
+        std::set<size_t> sent_tc_names;
+        uint64_t tc_seq = 0;
+        auto gen_tc_id = [&]() -> std::string {
+            return "call_" + std::to_string(created) + "_" + std::to_string(seq) + "_" + std::to_string(++tc_seq);
+        };
+
+        auto emit_chat_diffs = [&](const std::vector<common_chat_msg_diff> & all_diffs, bool is_partial) -> bool {
+            if (!req.stream) return true;
+            for (const auto & d_in : all_diffs) {
+                auto d = d_in;
+                // Flush pending tool-call headers before emitting new delta types
+                for (size_t i = 0; i < chat_msg.tool_calls.size(); ++i) {
+                    if (sent_tc_names.count(i) || chat_msg.tool_calls[i].name.empty()) continue;
+                    if (d.tool_call_index != i || !d.tool_call_delta.arguments.empty()) {
+                        common_chat_tool_call hdr;
+                        hdr.id = chat_msg.tool_calls[i].id;
+                        hdr.name = chat_msg.tool_calls[i].name;
+                        if (!send_sse_chunk(build_tool_call_delta_json(i, hdr, true), nullptr)) return false;
+                        sent_tc_names.insert(i);
+                    }
+                }
+                if (d.tool_call_index == std::string::npos) {
+                    if (!d.reasoning_content_delta.empty()) {
+                        if (!send_sse_chunk("{\"reasoning_content\":\"" + json_escape(d.reasoning_content_delta) + "\"}", nullptr)) {
+                            return false;
+                        }
+                    }
+                    if (!d.content_delta.empty()) {
+                        if (!send_sse_chunk("{\"content\":\"" + json_escape(d.content_delta) + "\"}", nullptr)) {
+                            return false;
+                        }
+                    }
+                } else {
+                    size_t i = d.tool_call_index;
+                    if (sent_tc_names.count(i)) {
+                        if (!d.tool_call_delta.arguments.empty()) {
+                            if (!send_sse_chunk(build_tool_call_delta_json(i, d.tool_call_delta, false), nullptr)) return false;
+                        }
+                    } else if (!d.tool_call_delta.arguments.empty() || !is_partial) {
+                        d.tool_call_delta.id   = chat_msg.tool_calls[i].id;
+                        d.tool_call_delta.name = chat_msg.tool_calls[i].name;
+                        if (!send_sse_chunk(build_tool_call_delta_json(i, d.tool_call_delta, true), nullptr)) return false;
+                        sent_tc_names.insert(i);
+                    }
+                }
+            }
+            if (!is_partial) {
+                for (size_t i = 0; i < chat_msg.tool_calls.size(); ++i) {
+                    if (!sent_tc_names.count(i) && !chat_msg.tool_calls[i].name.empty()) {
+                        if (!send_sse_chunk(build_tool_call_delta_json(i, chat_msg.tool_calls[i], true), nullptr)) return false;
+                        sent_tc_names.insert(i);
+                    }
+                }
+            }
+            return true;
+        };
+
+        auto feed_chat_session = [&](const common_chat_input & chunk, bool is_partial) -> bool {
+            auto prev = chat_msg;
+            auto next = is_partial ? chat_session.feed(chunk) : chat_session.finish(chunk);
+            if (!next.empty()) {
+                next.set_tool_call_ids(generated_tc_ids, gen_tc_id);
+                chat_msg = next;
+                auto diffs = common_chat_msg_diff::compute_diffs(prev, chat_msg);
+                return emit_chat_diffs(diffs, is_partial);
+            }
+            return true;
+        };
 
         auto emit_text = [&](const std::string & piece) -> bool {
             if (piece.empty()) return true;
@@ -1040,8 +1218,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             }
         };
 
-        // Process newly completed UTF-8 text through stop-string holdback buffer.
-        // Returns false if a stop string was matched or the client disconnected.
+        // Process newly completed UTF-8 text through stop-string holdback buffer (fallback mode).
         auto push_utf8_text = [&](const std::string & chunk_utf8) -> bool {
             if (chunk_utf8.empty()) return true;
             if (req.stop.empty()) {
@@ -1071,7 +1248,6 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             }
             if (hold_buf.size() > keep) {
                 size_t safe = hold_buf.size() - keep;
-                // Don't split a multi-byte UTF-8 codepoint
                 while (safe > 0 && ((unsigned char) hold_buf[safe] & 0xC0u) == 0x80u) --safe;
                 if (safe > 0) {
                     if (!emit_text(hold_buf.substr(0, safe))) return false;
@@ -1088,14 +1264,39 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 return false;
             }
             ++completion_tokens;
-            std::string piece = st.token_to_piece(tok);
-            if (!piece.empty()) {
-                pending_utf8 += piece;
-                size_t ready = utf8_complete_prefix_len(pending_utf8);
-                if (ready > 0) {
-                    std::string out_chunk = utf8_sanitize(pending_utf8.substr(0, ready));
-                    pending_utf8.erase(0, ready);
-                    if (!push_utf8_text(out_chunk)) return false;
+            if (use_chat_session) {
+                std::string piece_sp = st.token_to_piece(tok, true);
+                if (piece_sp == "<|content_model_end_sampling|>") {
+                    finish_reason = "stop";
+                    return false;
+                }
+                if (!piece_sp.empty()) {
+                    common_chat_input ci;
+                    ci.append(piece_sp, (llama_token) tok);
+                    if (!feed_chat_session(ci, true)) return false;
+                    if (!req.stop.empty()) {
+                        raw_tail_check += piece_sp;
+                        for (const auto & sw : req.stop) {
+                            if (raw_tail_check.find(sw) != std::string::npos) {
+                                finish_reason = "stop";
+                                return false;
+                            }
+                        }
+                        if (raw_tail_check.size() > 256) {
+                            raw_tail_check.erase(0, raw_tail_check.size() - 128);
+                        }
+                    }
+                }
+            } else {
+                std::string piece = st.token_to_piece(tok, false);
+                if (!piece.empty()) {
+                    pending_utf8 += piece;
+                    size_t ready = utf8_complete_prefix_len(pending_utf8);
+                    if (ready > 0) {
+                        std::string out_chunk = utf8_sanitize(pending_utf8.substr(0, ready));
+                        pending_utf8.erase(0, ready);
+                        if (!push_utf8_text(out_chunk)) return false;
+                    }
                 }
             }
             if (!client_alive) return false;
@@ -1238,15 +1439,22 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             }
         }
 
-        // Flush any remaining buffered UTF-8 / stop holdback bytes
+        // Flush any remaining buffered UTF-8 / stop holdback / chat_session final parse
         if (client_alive) {
-            if (!pending_utf8.empty()) {
-                push_utf8_text(utf8_sanitize(pending_utf8));
-                pending_utf8.clear();
-            }
-            if (!hold_buf.empty() && client_alive) {
-                emit_text(hold_buf);
-                hold_buf.clear();
+            if (use_chat_session) {
+                feed_chat_session(common_chat_input{}, false);
+                if (!chat_msg.tool_calls.empty()) {
+                    finish_reason = "tool_calls";
+                }
+            } else {
+                if (!pending_utf8.empty()) {
+                    push_utf8_text(utf8_sanitize(pending_utf8));
+                    pending_utf8.clear();
+                }
+                if (!hold_buf.empty() && client_alive) {
+                    emit_text(hold_buf);
+                    hold_buf.clear();
+                }
             }
         }
 
@@ -1270,13 +1478,38 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 }
             }
         } else {
+            std::string msg_json = "{\"role\":\"assistant\"";
+            if (use_chat_session) {
+                if (!chat_msg.reasoning_content.empty()) {
+                    msg_json += ",\"reasoning_content\":\"" + json_escape(chat_msg.reasoning_content) + "\"";
+                }
+                if (chat_msg.content.empty() && !chat_msg.tool_calls.empty()) {
+                    msg_json += ",\"content\":null";
+                } else {
+                    msg_json += ",\"content\":\"" + json_escape(chat_msg.content) + "\"";
+                }
+                if (!chat_msg.tool_calls.empty()) {
+                    msg_json += ",\"tool_calls\":[";
+                    for (size_t i = 0; i < chat_msg.tool_calls.size(); ++i) {
+                        if (i > 0) msg_json += ",";
+                        const auto & tc = chat_msg.tool_calls[i];
+                        msg_json += "{\"id\":\"" + json_escape(tc.id) +
+                                    "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.name) +
+                                    "\",\"arguments\":\"" + json_escape(tc.arguments) + "\"}}";
+                    }
+                    msg_json += "]";
+                }
+            } else {
+                msg_json += ",\"content\":\"" + json_escape(full_content) + "\"";
+            }
+            msg_json += "}";
+
             std::string body =
                 "{\"id\":\"" + req_id +
                 "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
                 ",\"model\":\"" + json_escape(resp_model) +
-                "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
-                json_escape(full_content) +
-                "\"},\"finish_reason\":\"" + finish_reason +
+                "\",\"choices\":[{\"index\":0,\"message\":" + msg_json +
+                ",\"finish_reason\":\"" + finish_reason +
                 "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens.size()) +
                 ",\"completion_tokens\":" + std::to_string(completion_tokens) +
                 ",\"total_tokens\":" + std::to_string(prompt_tokens.size() + (size_t) completion_tokens) +
@@ -1285,11 +1518,14 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         }
 
         fprintf(stderr,
-            "[ink-server] POST %s stream=%d prompt=%zu (cached=%zu, prefill=%zu in %.2fs = %.1f tok/s) "
-            "gen=%d in %.2fs = %.2f tok/s finish=%s%s\n",
-            http_req.path.c_str(), req.stream ? 1 : 0,
+            "[ink-server] POST %s model=%s stream=%d tools=%zu prompt=%zu (cached=%zu, prefill=%zu in %.2fs = %.1f tok/s) "
+            "gen=%d in %.2fs = %.2f tok/s think=%zu text=%zu tc=%zu finish=%s%s\n",
+            http_req.path.c_str(), resp_model.c_str(), req.stream ? 1 : 0, req.oai_tools.size(),
             prompt_tokens.size(), reused, n_prefill, t_pf, n_prefill / std::max(1e-6, t_pf),
             completion_tokens, t_dec, completion_tokens / t_dec,
+            use_chat_session ? chat_msg.reasoning_content.size() : (size_t) 0,
+            use_chat_session ? chat_msg.content.size() : full_content.size(),
+            use_chat_session ? chat_msg.tool_calls.size() : (size_t) 0,
             finish_reason.c_str(), client_alive ? "" : " (disconnected)");
     }
 }
@@ -1328,25 +1564,38 @@ static void handle_client(int client_fd, ServerState * st) {
         return;
     }
 
+    const std::vector<std::string> aliases = {
+        st->cfg.alias,
+        st->cfg.alias + "-high",
+        st->cfg.alias + "-nothink"
+    };
+
     if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
-        std::string body =
-            "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(st->cfg.alias) +
-            "\",\"object\":\"model\",\"created\":" + std::to_string(st->created_ts) +
-            ",\"owned_by\":\"inkling-metal\"}]}";
+        std::string body = "{\"object\":\"list\",\"data\":[";
+        for (size_t i = 0; i < aliases.size(); ++i) {
+            if (i > 0) body += ",";
+            body += "{\"id\":\"" + json_escape(aliases[i]) +
+                    "\",\"object\":\"model\",\"created\":" + std::to_string(st->created_ts) +
+                    ",\"owned_by\":\"inkling-metal\"}";
+        }
+        body += "]}";
         send_json_response(client_fd, 200, "OK", body);
         close(client_fd);
         return;
     }
 
-    const std::string single_model_path = "/v1/models/" + st->cfg.alias;
-    if (req.method == "GET" && req.path == single_model_path) {
-        std::string body =
-            "{\"id\":\"" + json_escape(st->cfg.alias) +
-            "\",\"object\":\"model\",\"created\":" + std::to_string(st->created_ts) +
-            ",\"owned_by\":\"inkling-metal\"}";
-        send_json_response(client_fd, 200, "OK", body);
-        close(client_fd);
-        return;
+    if (req.method == "GET") {
+        for (const auto & id : aliases) {
+            if (req.path == "/v1/models/" + id) {
+                std::string body =
+                    "{\"id\":\"" + json_escape(id) +
+                    "\",\"object\":\"model\",\"created\":" + std::to_string(st->created_ts) +
+                    ",\"owned_by\":\"inkling-metal\"}";
+                send_json_response(client_fd, 200, "OK", body);
+                close(client_fd);
+                return;
+            }
+        }
     }
 
     if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/chat/completions")) {
