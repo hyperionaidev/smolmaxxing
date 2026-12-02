@@ -238,19 +238,23 @@ struct Engine::Impl {
     size_t lm_off = 0;                 // GGUF: output.off; .inkpack: 0
     // SHRT 2-stage SVD LM-head
     bool shrt_ok = false;
-    bool shrt_enabled = !getenv("INK_SHRT") || atoi(getenv("INK_SHRT")) != 0;
+    bool shrt_enabled    = !getenv("INK_SHRT") || atoi(getenv("INK_SHRT")) != 0;
+    bool shrt_draft_only =  getenv("INK_SHRT_DRAFT_ONLY") && atoi(getenv("INK_SHRT_DRAFT_ONLY")) != 0;
     id<MTLBuffer> b_shrt_vr = nil, b_shrt_ur = nil, b_shrt_usc = nil;
     id<MTLBuffer> b_shrt_z = nil, b_shrt_cand_sc = nil, b_shrt_cand_id = nil, b_shrt_cands = nil;
     int shrt_rank = 0, shrt_k = 2048;
     // VCFG per-visit budgets
     bool has_vcfg = false;
     inkpack::VcfgSection vcfg = {};
-    // .inkpack scratch buffers & Round-3 GPU prefill / Q4_K BN=64 / GGUF grouped / Core-Pin / early-commit toggles
+    // .inkpack scratch buffers & Round-3 GPU prefill / Q4_K / GGUF grouped BN=32 / Core-Pin / early-commit toggles
     id<MTLBuffer> b_qgr = nil, b_moe_tiles = nil, b_top_pf = nil, b_moe_ind = nil;
-    bool gpu_pf_route    = !getenv("INK_GPU_PF_ROUTE")    || atoi(getenv("INK_GPU_PF_ROUTE"))    != 0;
-    bool use_mm_q4k_bn64 = !getenv("INK_MM_Q4K_BN64")     || atoi(getenv("INK_MM_Q4K_BN64"))     != 0;
-    bool gguf_grouped_pf = !getenv("INK_GGUF_GROUPED_PF") || atoi(getenv("INK_GGUF_GROUPED_PF")) != 0;
-    bool core_pin_cache  =  getenv("INK_CORE_PIN")        && atoi(getenv("INK_CORE_PIN"))        != 0;
+    bool gpu_pf_route    = !getenv("INK_GPU_PF_ROUTE") || atoi(getenv("INK_GPU_PF_ROUTE")) != 0;
+    bool use_mm_q4k_bn64 =  getenv("INK_MM_Q4K_BN64")  && atoi(getenv("INK_MM_Q4K_BN64"))  != 0;
+    bool gguf_grouped_pf =  getenv("INK_MM_MOE")
+                         ? (atoi(getenv("INK_MM_MOE")) != 0)
+                         : (!getenv("INK_GGUF_GROUPED_PF") || atoi(getenv("INK_GGUF_GROUPED_PF")) != 0);
+    bool core_pin_cache  =  getenv("INK_CORE_PIN")     && atoi(getenv("INK_CORE_PIN"))     != 0;
+    bool early_commit    =  getenv("INK_EARLY_COMMIT") && atoi(getenv("INK_EARLY_COMMIT")) != 0;
     bool warmed_cache    = false;
     std::vector<id<MTLCommandBuffer>> early_cbs;
     ~Impl() {
@@ -4111,7 +4115,7 @@ struct Engine::Impl {
             }
         }
 
-        // Zero-alloc flat counting sort into BN=64 tile descriptors (2x fewer tiles & 2x weight reuse!)
+        // Zero-alloc flat counting sort into BN=32 zero-spill tile descriptors!
         int cnt[N_EXPERT] = {}, start_off[N_EXPERT] = {}, cur_off[N_EXPERT] = {};
         float * wt = (float *) b_wt.contents;
         int32_t * rows = (int32_t *) b_rows.contents;
@@ -4130,8 +4134,8 @@ struct Engine::Impl {
             if (c == 0) continue;
             start_off[x] = r;
             cur_off[x]   = r;
-            for (int off = 0; off < c; off += 64) {
-                tiles[n_tiles++] = {x, r + off, std::min(64, c - off), 0};
+            for (int off = 0; off < c; off += 32) {
+                tiles[n_tiles++] = {x, r + off, std::min(32, c - off), 0};
             }
             r += c;
         }
@@ -4669,8 +4673,8 @@ struct Engine::Impl {
                 if (use_grp_gu || use_grp_dn) {
                     for (int i = 0; i < n; ++i) {
                         const int x = uniq[c0 + i], r0 = start[x], ne = (int) by[x].size();
-                        for (int off = 0; off < ne; off += 64) {
-                            all_tiles[tile_cursor++] = {slots[i], r0 + off, std::min(64, ne - off), x};
+                        for (int off = 0; off < ne; off += 32) {
+                            all_tiles[tile_cursor++] = {slots[i], r0 + off, std::min(32, ne - off), x};
                             n_chunk_tiles++;
                         }
                     }
@@ -4895,9 +4899,8 @@ struct Engine::Impl {
             }
         };
         auto maybe_split_enc = [&](int ord) {
-            // Early-commit pipelining on GPU-only decode/verify: commit visits 0..3 (~0.3 ms enc) so GPU starts
-            // executing immediately while CPU encodes visits 4..47 in parallel (hides 4.5 ms DVFS enc overhead!)
-            if (T <= 8 && !prof && cpu_jobs.empty() && (ord == 3 || ord == 15)) {
+            // Early-commit pipelining (opt-in via INK_EARLY_COMMIT=1; default OFF on GGUF to avoid IOPool drv_gap!)
+            if (early_commit && T <= 8 && !prof && cpu_jobs.empty() && (ord == 3 || ord == 15)) {
                 [enc endEncoding];
                 [cb commit];
                 early_cbs.push_back(cb);
@@ -4973,7 +4976,7 @@ struct Engine::Impl {
             if (cal_mode) append_fp16(b_x, cal_fin);
             if (want_logits) {
                 tag("lm_head");
-                const bool use_shrt = (shrt_ok && shrt_enabled && output.type == GGML_TYPE_Q3_K && !dump);
+                const bool use_shrt = (shrt_ok && shrt_enabled && !shrt_draft_only && output.type == GGML_TYPE_Q3_K && !dump);
                 if (all_logits && T > 1) {
                     if (use_shrt && T <= 8) {
                         dispatch_shrt_lm(enc, b_x, 0, T, b_logits);
@@ -6277,13 +6280,13 @@ struct Engine::Impl {
                 id<MTLBuffer> y_pf = buf((size_t) n_pairs * N_EMBD * 4);
                 memcpy(x_pf.contents, x_ref.data(), 8 * N_EMBD * 4);
                 for (int t = 8; t < T_pf; ++t) memcpy((float *) x_pf.contents + (size_t) t * N_EMBD, x_ref.data() + (size_t)(t % 8) * N_EMBD, N_EMBD * 4);
-                // First verify exact correctness on 65 rows of expert 0 (1 full 64-tok tile + 1 tail 1-tok tile)
+                // First verify exact correctness on 33 rows of expert 0 (1 full 32-tok tile + 1 tail 1-tok tile)
                 struct Tile { int32_t ex, r0, ne, pad; };
                 int32_t * sp = (int32_t *) s_pf.contents;
                 Tile * tp = (Tile *) t_pf.contents;
-                for (int i = 0; i < 65; ++i) sp[i] = i % 8;
-                tp[0] = {0, 0, 64, 0};
-                tp[1] = {0, 64, 1, 0};
+                for (int i = 0; i < 33; ++i) sp[i] = i % 8;
+                tp[0] = {0, 0, 32, 0};
+                tp[1] = {0, 32, 1, 0};
                 {
                     id<MTLCommandBuffer> c = [queue commandBuffer];
                     id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
@@ -6305,18 +6308,18 @@ struct Engine::Impl {
                 }
                 const float * mh0 = (const float *) h_pf.contents;
                 const float * my0 = (const float *) y_pf.contents;
-                const float * my64 = my0 + 64 * N_EMBD; // row 64 also has src=0 -> must equal ref_y0!
-                double nhm = 0, nym0 = 0, nym64 = 0;
+                const float * my32 = my0 + 32 * N_EMBD; // row 32 also has src=0 -> must equal ref_y0!
+                double nhm = 0, nym0 = 0, nym32 = 0;
                 for (int i = 0; i < N_FF; ++i) { double d = mh0[i] - ref_h0[i]; nhm += d * d; }
-                for (int i = 0; i < N_EMBD; ++i) { double d0 = my0[i] - ref_y0[i], d64 = my64[i] - ref_y0[i]; nym0 += d0 * d0; nym64 += d64 * d64; }
+                for (int i = 0; i < N_EMBD; ++i) { double d0 = my0[i] - ref_y0[i], d32 = my32[i] - ref_y0[i]; nym0 += d0 * d0; nym32 += d32 * d32; }
                 const double rel_mh = sqrt(nhm / std::max(dh, 1e-30));
                 const double rel_my0 = sqrt(nym0 / std::max(dy, 1e-30));
-                const double rel_my32 = sqrt(nym64 / std::max(dy, 1e-30));
+                const double rel_my32 = sqrt(nym32 / std::max(dy, 1e-30));
 
-                // Now benchmark full T=1280 layer (120 BN=64 tiles = 7680 pairs)
-                const int n_tiles = n_pairs / 64;
+                // Now benchmark full T=1280 layer (240 BN=32 tiles = 7680 pairs)
+                const int n_tiles = n_pairs / 32;
                 for (int i = 0; i < n_pairs; ++i) sp[i] = i % T_pf;
-                for (int ti = 0; ti < n_tiles; ++ti) tp[ti] = {ti % n_ex_test, ti * 64, 64, 0};
+                for (int ti = 0; ti < n_tiles; ++ti) tp[ti] = {ti % n_ex_test, ti * 32, 32, 0};
                 double t_pf_gu = 0, t_pf_dn = 0;
                 const int RP = 4;
                 {
@@ -6618,8 +6621,8 @@ struct Engine::Impl {
             }
             if (temp_shrt) { b_shrt_vr = nil; b_shrt_ur = nil; b_shrt_usc = nil; b_shrt_z = nil; b_shrt_cand_sc = nil; b_shrt_cand_id = nil; b_shrt_cands = nil; shrt_rank = 0; }
         }
-        // 6. BN=64 Q4_K Prefill GEMM verification & TFLOPS vs ggml BN=32
-        if (!L.empty()) {
+        // 6. BN=64 Q4_K Prefill GEMM verification (opt-in via INK_MM_Q4K_BN64=1; default uses ggml's zero-spill BN=32!)
+        if (use_mm_q4k_bn64 && !L.empty()) {
             const Wt & w = L[0].attn_qgr.ok() ? L[0].attn_qgr : L[0].wq;
             if (w.ok() && w.type == GGML_TYPE_Q4_K && (w.ne[0] % 256) == 0 && (w.ne[1] % 64) == 0) {
                 const int Tq = 512;
@@ -6662,10 +6665,11 @@ struct Engine::Impl {
                         rel_q4k, bad_q4k ? "FAIL" : "OK");
             }
         }
-        // 7. Native GGUF Grouped BN=64 Prefill MoE GEMMs (Q2_0 dn, IQ2_XXS/IQ2_XS/IQ1_S gu_situ) vs ggml mm + ink_situ
+        // 7. Native GGUF Grouped BN=32 Zero-Spill Prefill MoE GEMMs (Q2_0 dn, IQ2_XXS/IQ2_XS/IQ1_S gu_situ) vs ggml mm + ink_situ
         if (!is_pack && !groups.empty()) {
             struct Tile { int32_t ex, r0, ne, pad; };
-            const int Tt = 65; // tests 1 full 64-tok tile + 1 tail 1-tok tile!
+            const int Tt = 161; // 5 full 32-tok tiles + 1 tail 1-tok tile (216 TGs -> realistic M1 occupancy + tail check!)
+            const int n_tiles_t = (Tt + 31) / 32;
             id<MTLBuffer> xt = buf((size_t) Tt * N_EMBD * 4);
             id<MTLBuffer> st = buf((size_t) Tt * 4);
             id<MTLBuffer> tt = buf(16 * sizeof(Tile));
@@ -6690,8 +6694,10 @@ struct Engine::Impl {
                 const float gsc = L[il].ex.gu_scale[ex0];
                 for (int i = 0; i < Tt; ++i) ((float *) sc_tmp.contents)[i] = gsc;
                 Tile * tp = (Tile *) tt.contents;
-                tp[0] = {sl0, 0, 64, ex0};
-                tp[1] = {sl0, 64, 1, ex0};
+                for (int ti = 0; ti < n_tiles_t; ++ti) {
+                    const int off = ti * 32;
+                    tp[ti] = {sl0, off, std::min(32, Tt - off), ex0};
+                }
 
                 if (gr.gu_type == GGML_TYPE_IQ2_XXS || gr.gu_type == GGML_TYPE_IQ2_XS || gr.gu_type == GGML_TYPE_IQ1_S) {
                     const char * kn = gr.gu_type == GGML_TYPE_IQ2_XXS ? "ink_mm_iq2_xxs_gu_situ"
@@ -6715,7 +6721,7 @@ struct Engine::Impl {
                         id<MTLCommandBuffer> c = [queue commandBuffer];
                         id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
                         struct { int32_t ne00, n_ff; uint64_t nb01, stride; float beta, lambda; int32_t n_tiles; } ag = {
-                            N_EMBD, N_FF, ggml_row_size(gr.gu_type, N_EMBD), gr.gu_bytes, situ_beta, situ_lambda, 2
+                            N_EMBD, N_FF, ggml_row_size(gr.gu_type, N_EMBD), gr.gu_bytes, situ_beta, situ_lambda, n_tiles_t
                         };
                         for (int r = 0; r < 5; ++r) {
                             [e setComputePipelineState:pipe_lit(kn)];
@@ -6723,7 +6729,7 @@ struct Engine::Impl {
                             [e setBuffer:gr.gu_bank offset:0 atIndex:1]; [e setBuffer:xt offset:0 atIndex:2];
                             [e setBuffer:st offset:0 atIndex:3]; [e setBuffer:tt offset:0 atIndex:4];
                             [e setBuffer:b_gu_sc offset:(size_t) il * N_EXPERT * 4 atIndex:5]; [e setBuffer:h_got offset:0 atIndex:6];
-                            [e dispatchThreadgroups:MTLSizeMake(N_FF / 32, 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                            [e dispatchThreadgroups:MTLSizeMake(N_FF / 32, n_tiles_t, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                         }
                         [e endEncoding]; [c commit]; [c waitUntilCompleted];
                         t_gr = (c.GPUEndTime - c.GPUStartTime) / 5;
@@ -6734,7 +6740,7 @@ struct Engine::Impl {
                     const double rel = sqrt(n0 / std::max(d0, 1e-30));
                     const bool bad = rel > 2e-3;
                     fails += bad;
-                    fprintf(stderr, "GGUF BN=64 %-8s gu_situ (T=%d): ggml %.2f ms -> grp %.2f ms (%.2fx) | rel %.2e %s\n",
+                    fprintf(stderr, "GGUF BN=32 %-8s gu_situ (T=%d): ggml %.2f ms -> grp %.2f ms (%.2fx) | rel %.2e %s\n",
                             ggml_type_name(gr.gu_type), Tt, t_gg * 1e3, t_gr * 1e3, t_gg / t_gr, rel, bad ? "FAIL" : "OK");
                 }
                 if (gr.dn_type == GGML_TYPE_Q2_0 && !tested_q2) {
@@ -6752,14 +6758,14 @@ struct Engine::Impl {
                         id<MTLCommandBuffer> c = [queue commandBuffer];
                         id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
                         struct { int32_t ne00, ne01; uint64_t nb01, stride; int32_t n_tiles; } ad = {
-                            N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes, 2
+                            N_FF, N_EMBD, ggml_row_size(gr.dn_type, N_FF), gr.dn_bytes, n_tiles_t
                         };
                         for (int r = 0; r < 5; ++r) {
                             [e setComputePipelineState:pipe_lit("ink_mm_q2_0_dn")];
                             [e setBytes:&ad length:sizeof(ad) atIndex:0];
                             [e setBuffer:gr.dn_bank offset:0 atIndex:1]; [e setBuffer:h_ref offset:0 atIndex:2];
                             [e setBuffer:tt offset:0 atIndex:3]; [e setBuffer:y_got offset:0 atIndex:4];
-                            [e dispatchThreadgroups:MTLSizeMake(N_EMBD / 64, 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                            [e dispatchThreadgroups:MTLSizeMake(N_EMBD / 64, n_tiles_t, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                         }
                         [e endEncoding]; [c commit]; [c waitUntilCompleted];
                         t_gr = (c.GPUEndTime - c.GPUStartTime) / 5;
@@ -6770,7 +6776,7 @@ struct Engine::Impl {
                     const double rel = sqrt(n0 / std::max(d0, 1e-30));
                     const bool bad = rel > 2e-3;
                     fails += bad;
-                    fprintf(stderr, "GGUF BN=64 q2_0     dn      (T=%d): ggml %.2f ms -> grp %.2f ms (%.2fx) | rel %.2e %s\n",
+                    fprintf(stderr, "GGUF BN=32 q2_0     dn      (T=%d): ggml %.2f ms -> grp %.2f ms (%.2fx) | rel %.2e %s\n",
                             Tt, t_gg * 1e3, t_gr * 1e3, t_gg / t_gr, rel, bad ? "FAIL" : "OK");
                 }
             }
