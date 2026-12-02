@@ -42,6 +42,9 @@ public:
     const float * step(int32_t token, bool want_logits) { return eval(&token, 1, want_logits); }
     const float * eval_verify(const int32_t * tokens, int T);
     void rollback(int n_keep);
+    bool has_dspark() const;
+    int  dspark_draft(int32_t anchor_tok, int K_draft, int32_t * out_tokens);
+    void dspark_commit(int n_accepted);
     int n_vocab_pad() const;
     int  n_vocab() const;                      // unpadded vocabulary (200058)
     int  pos() const;

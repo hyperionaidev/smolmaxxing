@@ -4,6 +4,7 @@
 #include "engine.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -343,13 +344,21 @@ static int run_spec_bench(const char * model, const std::string & logits_file) {
     double acc_ewma[4] = {0.55, 0.68, 0.82, 0.90};
     auto len_bucket = [](int L) { return L <= 2 ? 0 : (L == 3 ? 1 : (L == 4 ? 2 : 3)); };
 
+    const bool use_dspark  = eng.has_dspark();
+    const bool dspark_only = getenv("INK_DSPARK_ONLY") && atoi(getenv("INK_DSPARK_ONLY")) != 0;
+    auto wall_now = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    const double t_wall0 = wall_now();
     auto s0 = eng.stats();
     int generated = 1, n_steps = 0, n_spec_steps = 0, n_drafted = 0, n_accepted = 0;
+    int n_ds_steps = 0, n_ds_drafted = 0, n_ds_accepted = 0;
     while (generated < n_dec) {
         std::vector<int32_t> draft;
         int match_len = 0;
+        bool from_dspark = false;
         const int H = (int) hist.size();
-        if (legacy_spec) {
+        if (dspark_only && use_dspark) {
+            // Skip suffix lookup when testing pure DSpark acceptance on prose
+        } else if (legacy_spec) {
             for (int n = 4; n >= 3 && draft.empty(); --n) {
                 if (H <= n) continue;
                 for (int i = H - n - 1; i >= 0; --i) {
@@ -384,12 +393,12 @@ static int run_spec_bench(const char * model, const std::string & logits_file) {
                     while (L < 16 && e - L >= 0 && H - 1 - L >= 0 && hist[e - L] == hist[H - 1 - L]) ++L;
                     if (L > best_L) { best_L = L; best_end = e; if (L == 16) break; }
                 }
-                const bool allow_match = (best_L >= 3) || (best_L == 2 && bg_cnt >= 2 && bg_det);
+                const bool allow_match = use_dspark ? (best_L >= 4) : ((best_L >= 3) || (best_L == 2 && bg_cnt >= 2 && bg_det));
                 if (allow_match && best_end >= 0 && best_end + 1 < H) {
                     match_len = best_L;
                     const int avail = std::min({max_draft, H - (best_end + 1), n_dec - generated});
                     int chosen_d = avail;
-                    if (adapt_gate) {
+                    if (adapt_gate && !use_dspark) {
                         const double p = acc_ewma[len_bucket(best_L)];
                         const double base_tps = 1.0 / std::max(1e-4, lat_ewma[1]);
                         double best_tps = base_tps * 1.01; // require >=1% expected speedup to speculate
@@ -406,6 +415,15 @@ static int run_spec_bench(const char * model, const std::string & logits_file) {
                     }
                     for (int k = 0; k < chosen_d; ++k) draft.push_back(hist[best_end + 1 + k]);
                 }
+            }
+        }
+        if (draft.empty() && use_dspark) {
+            const int k_want = std::min({max_draft, 7, n_dec - generated});
+            if (k_want >= 1) {
+                int32_t ds_buf[8];
+                const int got = eng.dspark_draft(cur, k_want, ds_buf);
+                for (int k = 0; k < got; ++k) draft.push_back(ds_buf[k]);
+                from_dspark = !draft.empty();
             }
         }
         n_steps++;
@@ -425,6 +443,7 @@ static int run_spec_bench(const char * model, const std::string & logits_file) {
         } else {
             n_spec_steps++;
             n_drafted += (int) draft.size();
+            if (from_dspark) { n_ds_steps++; n_ds_drafted += (int) draft.size(); }
             int32_t batch[8];
             batch[0] = cur;
             for (size_t k = 0; k < draft.size(); ++k) batch[k + 1] = draft[k];
@@ -448,10 +467,14 @@ static int run_spec_bench(const char * model, const std::string & logits_file) {
                 if (t == (int) draft.size()) next_tok = pred;
             }
             n_accepted += acc;
-            const int bkt = len_bucket(match_len);
-            const double step_rate = (double) acc / (double) draft.size();
-            acc_ewma[bkt] = 0.75 * acc_ewma[bkt] + 0.25 * step_rate;
+            if (from_dspark) n_ds_accepted += acc;
+            if (!from_dspark) {
+                const int bkt = len_bucket(match_len);
+                const double step_rate = (double) acc / (double) draft.size();
+                acc_ewma[bkt] = 0.75 * acc_ewma[bkt] + 0.25 * step_rate;
+            }
             eng.rollback(acc + 1);
+            eng.dspark_commit(acc + 1);
             if (generated < n_dec) {
                 cur = next_tok;
                 push_tok(cur);
@@ -459,11 +482,17 @@ static int run_spec_bench(const char * model, const std::string & logits_file) {
             }
         }
     }
+    const double dt_wall = wall_now() - t_wall0;
     auto s1 = eng.stats();
-    const double dt = s1.t_total - s0.t_total;
-    printf("spec decode %d tok in %.2f s = %.2f tok/s (gpu %.2f s, steps %d, spec_steps %d, drafted %d, accepted %d = %.1f%%)\n",
-           generated, dt, generated / dt, s1.t_gpu - s0.t_gpu, n_steps, n_spec_steps, n_drafted, n_accepted,
-           100.0 * n_accepted / std::max(1, n_drafted));
+    printf("spec decode %d tok in %.2f s = %.2f tok/s (gpu %.2f s, steps %d, spec_steps %d, drafted %d, accepted %d = %.1f%%, avg %.2f tok/step)\n",
+           generated, dt_wall, generated / dt_wall, s1.t_gpu - s0.t_gpu, n_steps, n_spec_steps, n_drafted, n_accepted,
+           100.0 * n_accepted / std::max(1, n_drafted), (double) generated / std::max(1, n_steps));
+    if (n_ds_steps > 0) {
+        printf("  dspark breakdown: %d steps, drafted %d, accepted %d (%.1f%%, avg +%.2f draft/step -> %.2f tok/step)\n",
+               n_ds_steps, n_ds_drafted, n_ds_accepted, 100.0 * n_ds_accepted / std::max(1, n_ds_drafted),
+               (double) n_ds_accepted / n_ds_steps, 1.0 + (double) n_ds_accepted / n_ds_steps);
+    }
+    eng.report();
     if (getenv("INK_SPEC_VERIFY") && atoi(getenv("INK_SPEC_VERIFY")) != 0) {
         eng.reset();
         const float * lg2 = eng.eval(toks.data(), (int) toks.size(), true);

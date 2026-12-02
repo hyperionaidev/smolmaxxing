@@ -268,7 +268,8 @@ struct Engine::Impl {
         return has_vcfg && (vcfg.skip_flags[il] & ink_spec::VSKIP_VISIT) != 0;
     }
 
-    void lm_head_shrt(id<MTLComputeCommandEncoder> e, id<MTLBuffer> xb, size_t xoff, int T) {
+    void lm_head_shrt(id<MTLComputeCommandEncoder> e, id<MTLBuffer> xb, size_t xoff, int T, float sc_override = -1.0f) {
+        const float eff_sc = sc_override >= 0.0f ? sc_override : softcap;
         const int R = (int) shrt_hdr.rank;
         const int K = shrt_K;
         // Stage 0: z[T, R] = x[T, D] @ V_R^T
@@ -284,7 +285,7 @@ struct Engine::Impl {
         bar();
         // Stage 1: U_R @ z -> approx softcapped logits + 16384 candidates/token
         {
-            struct { int32_t R, V, V_pad, T; float softcap; } a = {R, n_vocab, n_vocab_pad, T, softcap};
+            struct { int32_t R, V, V_pad, T; float softcap; } a = {R, n_vocab, n_vocab_pad, T, eff_sc};
             if (T == 1) {
                 [e setComputePipelineState:pipe_lit("ink_lm_svd_stage1_q8_t1")];
                 [e setBytes:&a length:sizeof(a) atIndex:0];
@@ -322,7 +323,7 @@ struct Engine::Impl {
         // Stage 2: Exact Q3_K mat-vec + softcap on ONLY top-K candidate rows
         {
             struct { int32_t ne00, ne01, K, T, dst_stride; uint64_t nb01; float softcap; } a =
-                {(int32_t) output.ne[0], n_vocab, K, T, n_vocab_pad, ggml_row_size(output.type, output.ne[0]), softcap};
+                {(int32_t) output.ne[0], n_vocab, K, T, n_vocab_pad, ggml_row_size(output.type, output.ne[0]), eff_sc};
             [e setComputePipelineState:pipe_lit("ink_mv_q3_K_indexed")];
             [e setBytes:&a length:sizeof(a) atIndex:0];
             [e setBuffer:res offset:output.off atIndex:1];
@@ -331,6 +332,494 @@ struct Engine::Impl {
             [e setBuffer:b_logits offset:0 atIndex:4];
             [e dispatchThreadgroups:MTLSizeMake((K + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
         }
+    }
+
+    // ---------------------------------------------------------- DSpark (Official DFlash 3-block parallel drafter)
+    struct DSparkLayer {
+        bool swa = true;
+        Wt attn_norm, wq, wk, wv, wo, q_norm, k_norm;
+        Wt ffn_norm, gate, up, down;
+        Wt ctx_mix, ctx_norm, wk_ctx, wv_ctx, k_ctx_norm;
+    };
+    bool ds_active = false;
+    int  ds_n_layers = 3, ds_ff = 9216, ds_block_size = 8, ds_swa_win = 1025, ds_markov_rank = 256;
+    float ds_eps = 1e-6f, ds_rope_base = 1e6f;
+    int  ds_rope_neox = 1, ds_pos = 0, ds_last_T = 0;
+    int  ds_tap_ord[4] = {5, 23, 41, 48};
+    std::vector<DSparkLayer> ds_L;
+    Wt ds_tok_norm, ds_out_norm, ds_mask_embd, ds_markov_ctx_mix, ds_markov_ctx_norm, ds_joint_proj, ds_joint_proj_b, ds_markov_w2_b;
+    id<MTLBuffer> ds_res = nil;
+    std::vector<id<MTLBuffer>> ds_kc, ds_vc;
+    id<MTLBuffer> b_ds_taps = nil, b_ds_f_rnn = nil, b_ds_ctx = nil, b_ds_cur = nil, b_ds_x = nil,
+                  b_ds_q = nil, b_ds_k = nil, b_ds_v = nil, b_ds_att = nil, b_ds_o = nil,
+                  b_ds_gate = nil, b_ds_up = nil, b_ds_emb_row = nil;
+    int    ds_fd = -1;
+    void * ds_mmap = nullptr;
+    size_t ds_mmap_len = 0;
+    uint64_t ds_w1_off = 0, ds_w2_off = 0;
+    ggml_type ds_w1_type = GGML_TYPE_BF16, ds_w2_type = GGML_TYPE_BF16;
+    size_t ds_w1_row = 0, ds_w2_row = 0;
+    double ds_t_inject = 0.0, ds_t_draft_gpu = 0.0, ds_t_markov = 0.0;
+    uint64_t ds_n_drafts = 0;
+
+    static inline float bf16_to_f32(uint16_t b) {
+        uint32_t u = (uint32_t) b << 16;
+        float f; memcpy(&f, &u, 4); return f;
+    }
+    void ds_rmsnorm(id<MTLComputeCommandEncoder> e, id<MTLBuffer> x, size_t xo, const Wt & w, id<MTLBuffer> out, size_t oo, int n, int nrows, float eps_v) {
+        struct { int32_t n, nrows; float eps; int32_t has_w, w_rows, o_stride; } a = {n, nrows, eps_v, 1, 1, 0};
+        [e setComputePipelineState:pipe_lit("ink_rmsnorm")];
+        [e setBytes:&a length:sizeof(a) atIndex:0];
+        [e setBuffer:x offset:xo atIndex:1];
+        [e setBuffer:ds_res offset:w.off atIndex:2];
+        [e setBuffer:out offset:oo atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(nrows, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min(256, ((n + 31) / 32) * 32), 1, 1)];
+    }
+    void ds_proj(id<MTLComputeCommandEncoder> e, const Wt & w, id<MTLBuffer> xb, int T, id<MTLBuffer> yb) {
+        if (T == 1)      mv(e, w.type, w.ne[0], w.ne[1], ds_res, w.off, xb, 0, yb, 0);
+        else if (T <= 8) mv_batch_ggml(e, w.type, w.ne[0], w.ne[1], ds_res, w.off, xb, 0, T, yb, 0);
+        else             mm(e, w.type, w.ne[0], w.ne[1], ds_res, w.off, xb, 0, T, yb, 0);
+    }
+
+    bool load_dspark(const std::string & path, std::string & err) {
+        ggml_context * meta = nullptr;
+        gguf_init_params gp = {true, &meta};
+        gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+        if (!g) { err = "cannot read DSpark GGUF " + path; return false; }
+        auto u32 = [&](const char * k, uint32_t d = 0) { const int64_t i = gguf_find_key(g, k); return i < 0 ? d : gguf_get_val_u32(g, i); };
+        auto f32 = [&](const char * k, float d = 0.0f) { const int64_t i = gguf_find_key(g, k); return i < 0 ? d : gguf_get_val_f32(g, i); };
+        ds_n_layers   = (int) u32("dflash.block_count", 3);
+        ds_ff         = (int) u32("dflash.feed_forward_length", 9216);
+        ds_block_size = (int) u32("dflash.block_size", 8);
+        ds_swa_win    = (int) u32("dflash.attention.sliding_window", 1025);
+        ds_eps        = f32("dflash.attention.layer_norm_rms_epsilon", 1e-6f);
+        ds_rope_base  = f32("dflash.rope.freq_base", 1e6f);
+        if (getenv("INK_DSPARK_ROPE_NEOX")) ds_rope_neox = atoi(getenv("INK_DSPARK_ROPE_NEOX"));
+        if (const char * tp = getenv("INK_DSPARK_TAPS")) {
+            sscanf(tp, "%d,%d,%d,%d", &ds_tap_ord[0], &ds_tap_ord[1], &ds_tap_ord[2], &ds_tap_ord[3]);
+        } else {
+            const int64_t tk = gguf_find_key(g, "dflash.target_layers");
+            if (tk >= 0 && gguf_get_arr_n(g, tk) == 4) {
+                const gguf_type at = gguf_get_arr_type(g, tk);
+                if (at == GGUF_TYPE_INT64 || at == GGUF_TYPE_UINT64) {
+                    const int64_t * arr = (const int64_t *) gguf_get_arr_data(g, tk);
+                    for (int i = 0; i < 4; ++i) ds_tap_ord[i] = (int) arr[i];
+                } else {
+                    const int32_t * arr = (const int32_t *) gguf_get_arr_data(g, tk);
+                    for (int i = 0; i < 4; ++i) ds_tap_ord[i] = (int) arr[i];
+                }
+            }
+        }
+        ds_L.resize(ds_n_layers);
+        const int64_t swk = gguf_find_key(g, "dflash.attention.sliding_window_pattern");
+        if (swk >= 0 && gguf_get_arr_n(g, swk) == (size_t) ds_n_layers) {
+            const bool * pat = (const bool *) gguf_get_arr_data(g, swk);
+            for (int i = 0; i < ds_n_layers; ++i) ds_L[i].swa = pat[i];
+        } else {
+            for (int i = 0; i < ds_n_layers; ++i) ds_L[i].swa = (i != 1);
+        }
+
+        const size_t data_off = gguf_get_data_offset(g);
+        ds_fd = open(path.c_str(), O_RDONLY);
+        if (ds_fd < 0) { gguf_free(g); ggml_free(meta); err = "cannot open DSpark " + path; return false; }
+        ds_mmap_len = (size_t) lseek(ds_fd, 0, SEEK_END);
+        ds_mmap = mmap(nullptr, ds_mmap_len, PROT_READ, MAP_PRIVATE, ds_fd, 0);
+        if (ds_mmap == MAP_FAILED) { ds_mmap = nullptr; close(ds_fd); gguf_free(g); ggml_free(meta); err = "mmap DSpark failed"; return false; }
+
+        const bool keep_q8 = getenv("INK_DSPARK_Q8") && atoi(getenv("INK_DSPARK_Q8")) != 0;
+        const ggml_type blk_target = keep_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_Q4_0;
+
+        struct DsPend { uint64_t foff; size_t dst; ggml_type src_t, dst_t; size_t src_bytes; int64_t nrows, ncols; int conv; };
+        std::vector<DsPend> pend;
+        std::map<std::string, Wt> W;
+        size_t total = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(meta); t; t = ggml_get_next_tensor(meta, t)) {
+            const std::string name = t->name;
+            const uint64_t foff = data_off + gguf_get_tensor_offset(g, gguf_find_tensor(g, t->name));
+            if (name == "markov_w1.weight") {
+                ds_w1_off = foff; ds_w1_type = t->type; ds_markov_rank = (int) t->ne[0];
+                ds_w1_row = ggml_row_size(t->type, t->ne[0]);
+                continue;
+            }
+            if (name == "markov_w2.weight") {
+                ds_w2_off = foff; ds_w2_type = t->type;
+                ds_w2_row = ggml_row_size(t->type, t->ne[0]);
+                continue;
+            }
+            Wt w; w.name = name; w.type = t->type;
+            for (int d = 0; d < 4; ++d) w.ne[d] = t->ne[d];
+            const size_t src_bytes = ggml_nbytes(t);
+            const bool is_blk_mat = (name.rfind("blk.", 0) == 0) &&
+                (name.find("attn_q.weight") != std::string::npos || name.find("attn_k.weight") != std::string::npos ||
+                 name.find("attn_v.weight") != std::string::npos || name.find("attn_output.weight") != std::string::npos ||
+                 name.find("attn_k_ctx.weight") != std::string::npos || name.find("attn_v_ctx.weight") != std::string::npos ||
+                 name.find("ffn_gate.weight") != std::string::npos || name.find("ffn_up.weight") != std::string::npos ||
+                 name.find("ffn_down.weight") != std::string::npos);
+            const bool is_joint = (name == "joint_proj.weight");
+            int conv = 0;
+            ggml_type dst_t = t->type;
+            if (is_blk_mat && t->type != blk_target && (t->ne[0] % 32 == 0)) {
+                conv = 2; w.type = blk_target; dst_t = blk_target;
+            } else if (is_joint) {
+                conv = 1; w.type = GGML_TYPE_F16; dst_t = GGML_TYPE_F16;
+            } else if (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16) {
+                conv = 3; w.type = GGML_TYPE_F32; dst_t = GGML_TYPE_F32;
+            }
+            w.nbytes = conv == 2 ? ggml_row_size(dst_t, t->ne[0]) * (size_t) t->ne[1]
+                     : (conv == 1 ? (size_t) ggml_nelements(t) * 2
+                     : (conv == 3 ? (size_t) ggml_nelements(t) * 4 : src_bytes));
+            w.off = total;
+            total += (w.nbytes + 255) & ~(size_t) 255;
+            pend.push_back({foff, w.off, t->type, dst_t, src_bytes, t->ne[1], t->ne[0], conv});
+            W[name] = w;
+        }
+        ds_res = buf_vm(total, true);
+        if (!ds_res) { gguf_free(g); ggml_free(meta); err = "cannot allocate DSpark resident buffer"; return false; }
+        for (const auto & pd : pend) {
+            const uint8_t * src = (const uint8_t *) ds_mmap + pd.foff;
+            uint8_t * dst = (uint8_t *) ds_res.contents + pd.dst;
+            if (pd.conv == 0) {
+                memcpy(dst, src, pd.src_bytes);
+            } else {
+                const size_t ne = (size_t) pd.nrows * pd.ncols;
+                std::vector<float> tmp(ne);
+                if (pd.src_t == GGML_TYPE_F32) memcpy(tmp.data(), src, ne * 4);
+                else ggml_get_type_traits(pd.src_t)->to_float(src, tmp.data(), (int64_t) ne);
+                if (pd.conv == 2) {
+                    ggml_quantize_chunk(pd.dst_t, tmp.data(), dst, 0, pd.nrows, pd.ncols, nullptr);
+                } else if (pd.conv == 1) {
+                    uint16_t * h = (uint16_t *) dst;
+                    for (size_t k = 0; k < ne; ++k) h[k] = ggml_fp32_to_fp16(tmp[k]);
+                } else {
+                    memcpy(dst, tmp.data(), ne * 4);
+                }
+            }
+        }
+        auto get = [&](const std::string & k) -> Wt { auto it = W.find(k); return it == W.end() ? Wt{} : it->second; };
+        for (int i = 0; i < ds_n_layers; ++i) {
+            std::string p = "blk." + std::to_string(i) + ".";
+            auto & l = ds_L[i];
+            l.attn_norm  = get(p + "attn_norm.weight");
+            l.wq         = get(p + "attn_q.weight");
+            l.wk         = get(p + "attn_k.weight");
+            l.wv         = get(p + "attn_v.weight");
+            l.wo         = get(p + "attn_output.weight");
+            l.q_norm     = get(p + "attn_q_norm.weight");
+            l.k_norm     = get(p + "attn_k_norm.weight");
+            l.ffn_norm   = get(p + "ffn_norm.weight");
+            l.gate       = get(p + "ffn_gate.weight");
+            l.up         = get(p + "ffn_up.weight");
+            l.down       = get(p + "ffn_down.weight");
+            l.ctx_mix    = get(p + "ctx_mix.weight");
+            l.ctx_norm   = get(p + "ctx_norm.weight");
+            l.wk_ctx     = get(p + "attn_k_ctx.weight");
+            l.wv_ctx     = get(p + "attn_v_ctx.weight");
+            l.k_ctx_norm = get(p + "attn_k_ctx_norm.weight");
+        }
+        ds_tok_norm        = get("token_embd_norm.weight");
+        ds_out_norm        = get("output_norm.weight");
+        ds_mask_embd       = get("mask_embd.weight");
+        if (!ds_mask_embd.ok()) ds_mask_embd = get("dspark_mask_embd.weight");
+        ds_markov_ctx_mix  = get("markov_ctx_mix.weight");
+        ds_markov_ctx_norm = get("markov_ctx_norm.weight");
+        ds_joint_proj      = get("joint_proj.weight");
+        ds_joint_proj_b    = get("joint_proj.bias");
+        ds_markov_w2_b     = get("markov_w2.bias");
+
+        ds_kc.resize(ds_n_layers); ds_vc.resize(ds_n_layers);
+        for (int i = 0; i < ds_n_layers; ++i) {
+            ds_kc[i] = buf_vm((size_t) opt.n_ctx * KV_W * 2, false);
+            ds_vc[i] = buf_vm((size_t) opt.n_ctx * KV_W * 2, false);
+        }
+        b_ds_taps    = buf((size_t) 4 * UB * N_EMBD * 4);
+        b_ds_f_rnn   = buf((size_t) N_EMBD * 4);
+        b_ds_ctx     = buf((size_t) UB * N_EMBD * 4);
+        b_ds_cur     = buf((size_t) 8 * N_EMBD * 4);
+        b_ds_x       = buf((size_t) 8 * N_EMBD * 4);
+        b_ds_q       = buf((size_t) 8 * N_Q * 4);
+        b_ds_k       = buf((size_t) std::max(UB, 8) * KV_W * 4);
+        b_ds_v       = buf((size_t) std::max(UB, 8) * KV_W * 4);
+        b_ds_att     = buf((size_t) 8 * N_Q * 4);
+        b_ds_o       = buf((size_t) 8 * N_EMBD * 4);
+        b_ds_gate    = buf((size_t) 8 * ds_ff * 4);
+        b_ds_up      = buf((size_t) 8 * ds_ff * 4);
+        b_ds_emb_row = buf(emb_row);
+
+        ds_active = true;
+        ds_pos = 0;
+        if (opt.verbose) {
+            fprintf(stderr, "ink: loaded DSpark %s (%d blocks %s, wired %.1f MiB + mmap markov_w1/w2 0 MiB, taps=[%d,%d,%d,%d], neox=%d)\n",
+                    path.c_str(), ds_n_layers, ggml_type_name(blk_target), total / 1048576.0,
+                    ds_tap_ord[0], ds_tap_ord[1], ds_tap_ord[2], ds_tap_ord[3], ds_rope_neox);
+        }
+        gguf_free(g);
+        ggml_free(meta);
+        return true;
+    }
+
+    // Inject n_tok newly committed tokens' tapped target features (stored in b_ds_taps[4, ds_last_T, N_EMBD]) at positions pos0..pos0+n_tok-1
+    void dspark_inject(int n_tok, int pos0) {
+        if (!ds_active || n_tok <= 0) return;
+        const double t0 = now_s();
+        const int tap_stride = std::max(n_tok, ds_last_T);
+        begin();
+        // 1. Update f_rnn from last committed token (t = n_tok - 1)
+        if (ds_markov_ctx_mix.ok()) {
+            struct { int32_t D, n_taps, T, tap_stride; float eps; } ma = {N_EMBD, 4, n_tok, tap_stride, ds_eps};
+            [enc setComputePipelineState:pipe_lit("ink_dspark_ctx_mix")];
+            [enc setBytes:&ma length:sizeof(ma) atIndex:0];
+            [enc setBuffer:b_ds_taps offset:0 atIndex:1];
+            [enc setBuffer:ds_res offset:ds_markov_ctx_mix.off atIndex:2];
+            [enc setBuffer:ds_res offset:ds_markov_ctx_norm.off atIndex:3];
+            [enc setBuffer:b_ds_ctx offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(n_tok, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar();
+            copy(enc, b_ds_ctx, (size_t)(n_tok - 1) * N_EMBD * 4, b_ds_f_rnn, 0, N_EMBD);
+            bar();
+        }
+        // 2. Per-layer context KV projection + norm + RoPE + store
+        for (int il = 0; il < ds_n_layers; ++il) {
+            const auto & l = ds_L[il];
+            struct { int32_t D, n_taps, T, tap_stride; float eps; } ma = {N_EMBD, 4, n_tok, tap_stride, ds_eps};
+            [enc setComputePipelineState:pipe_lit("ink_dspark_ctx_mix")];
+            [enc setBytes:&ma length:sizeof(ma) atIndex:0];
+            [enc setBuffer:b_ds_taps offset:0 atIndex:1];
+            [enc setBuffer:ds_res offset:l.ctx_mix.off atIndex:2];
+            [enc setBuffer:ds_res offset:l.ctx_norm.off atIndex:3];
+            [enc setBuffer:b_ds_ctx offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(n_tok, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar();
+            ds_proj(enc, l.wk_ctx, b_ds_ctx, n_tok, b_ds_k);
+            ds_proj(enc, l.wv_ctx, b_ds_ctx, n_tok, b_ds_v);
+            bar();
+            ds_rmsnorm(enc, b_ds_k, 0, l.k_ctx_norm, b_ds_k, 0, HEAD_DIM, n_tok * N_HEAD_KV, ds_eps);
+            bar();
+            {
+                struct { int32_t n_heads, head_dim, pos0, T; float freq_base; int32_t neox; } ra =
+                    {N_HEAD_KV, HEAD_DIM, pos0, n_tok, ds_rope_base, ds_rope_neox};
+                [enc setComputePipelineState:pipe_lit("ink_dspark_rope")];
+                [enc setBytes:&ra length:sizeof(ra) atIndex:0];
+                [enc setBuffer:b_ds_k offset:0 atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, n_tok, 1) threadsPerThreadgroup:MTLSizeMake(HEAD_DIM / 2, 1, 1)];
+            }
+            bar();
+            {
+                struct { int32_t width, cell0, ring, T; } ka = {KV_W, pos0, 0, n_tok};
+                [enc setComputePipelineState:pipe_lit("ink_kv_store")];
+                [enc setBytes:&ka length:sizeof(ka) atIndex:0];
+                [enc setBuffer:b_ds_k offset:0 atIndex:1];
+                [enc setBuffer:b_ds_v offset:0 atIndex:2];
+                [enc setBuffer:ds_kc[il] offset:0 atIndex:3];
+                [enc setBuffer:ds_vc[il] offset:0 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(KV_W, n_tok, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            bar();
+        }
+        end_wait();
+        ds_pos = pos0 + n_tok;
+        ds_t_inject += (now_s() - t0);
+    }
+
+    int dspark_draft(int32_t anchor_tok, int K_draft, int32_t * out_tokens) {
+        if (!ds_active || K_draft < 1) return 0;
+        K_draft = std::min(K_draft, ds_block_size - 1);
+        const int B = K_draft + 1;
+        const int pos_anchor = ds_pos;
+
+        // 1. Fetch anchor embedding row (hot preload / cache / fd_emb)
+        const double tg0 = now_s();
+        {
+            const int n_pre = emb_row > 0 ? (int)(emb_preload.size() / emb_row) : 0;
+            uint8_t * dst = (uint8_t *) b_ds_emb_row.contents;
+            if (anchor_tok >= 0 && anchor_tok < n_pre) {
+                memcpy(dst, emb_preload.data() + (size_t) anchor_tok * emb_row, emb_row);
+            } else {
+                auto it = emb_cache.find(anchor_tok);
+                if (it != emb_cache.end()) memcpy(dst, it->second.data(), emb_row);
+                else if (pread(fd_emb, dst, emb_row, (off_t)(emb_off + (uint64_t) anchor_tok * emb_row)) != (ssize_t) emb_row) return 0;
+            }
+        }
+        // 2. Single Metal CB: anchor embed + masks -> 3 DSpark layers -> uncapped LM-head (SHRT or Q3_K)
+        begin();
+        {
+            int32_t n = N_EMBD;
+            [enc setComputePipelineState:pipe_lit("ink_embed_iq4xs")];
+            [enc setBuffer:b_ds_emb_row offset:0 atIndex:0];
+            [enc setBytes:&n length:4 atIndex:1];
+            [enc setBuffer:b_ds_cur offset:0 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(N_EMBD / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(144, 1, 1)];
+            bar();
+            if (ds_tok_norm.ok()) {
+                ds_rmsnorm(enc, b_ds_cur, 0, ds_tok_norm, b_ds_cur, 0, N_EMBD, 1, ds_eps);
+            }
+            // Copy mask embeddings [0..K_draft-1] into slots [1..K_draft] of b_ds_cur
+            copy(enc, ds_res, ds_mask_embd.off, b_ds_cur, (size_t) N_EMBD * 4, K_draft * N_EMBD);
+            bar();
+        }
+        for (int il = 0; il < ds_n_layers; ++il) {
+            const auto & l = ds_L[il];
+            ds_rmsnorm(enc, b_ds_cur, 0, l.attn_norm, b_ds_x, 0, N_EMBD, B, ds_eps);
+            bar();
+            ds_proj(enc, l.wq, b_ds_x, B, b_ds_q);
+            ds_proj(enc, l.wk, b_ds_x, B, b_ds_k);
+            ds_proj(enc, l.wv, b_ds_x, B, b_ds_v);
+            bar();
+            ds_rmsnorm(enc, b_ds_q, 0, l.q_norm, b_ds_q, 0, HEAD_DIM, B * N_HEAD, ds_eps);
+            ds_rmsnorm(enc, b_ds_k, 0, l.k_norm, b_ds_k, 0, HEAD_DIM, B * N_HEAD_KV, ds_eps);
+            bar();
+            {
+                struct { int32_t n_heads, head_dim, pos0, T; float freq_base; int32_t neox; } raq =
+                    {N_HEAD, HEAD_DIM, pos_anchor, B, ds_rope_base, ds_rope_neox};
+                [enc setComputePipelineState:pipe_lit("ink_dspark_rope")];
+                [enc setBytes:&raq length:sizeof(raq) atIndex:0];
+                [enc setBuffer:b_ds_q offset:0 atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(N_HEAD, B, 1) threadsPerThreadgroup:MTLSizeMake(HEAD_DIM / 2, 1, 1)];
+
+                struct { int32_t n_heads, head_dim, pos0, T; float freq_base; int32_t neox; } rak =
+                    {N_HEAD_KV, HEAD_DIM, pos_anchor, B, ds_rope_base, ds_rope_neox};
+                [enc setBytes:&rak length:sizeof(rak) atIndex:0];
+                [enc setBuffer:b_ds_k offset:0 atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, B, 1) threadsPerThreadgroup:MTLSizeMake(HEAD_DIM / 2, 1, 1)];
+            }
+            bar();
+            {
+                const int k_start = l.swa ? std::max(0, pos_anchor - (ds_swa_win - 1)) : 0;
+                struct { int32_t n_heads, n_kv_heads, head_dim, k_start, pos_anchor, B; float scale; } aa =
+                    {N_HEAD, N_HEAD_KV, HEAD_DIM, k_start, pos_anchor, B, 1.0f / sqrtf((float) HEAD_DIM)};
+                [enc setComputePipelineState:pipe_lit("ink_dspark_attn")];
+                [enc setBytes:&aa length:sizeof(aa) atIndex:0];
+                [enc setBuffer:b_ds_q offset:0 atIndex:1];
+                [enc setBuffer:ds_kc[il] offset:0 atIndex:2];
+                [enc setBuffer:ds_vc[il] offset:0 atIndex:3];
+                [enc setBuffer:b_ds_k offset:0 atIndex:4];
+                [enc setBuffer:b_ds_v offset:0 atIndex:5];
+                [enc setBuffer:b_ds_att offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(N_HEAD, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            }
+            bar();
+            ds_proj(enc, l.wo, b_ds_att, B, b_ds_o);
+            bar();
+            ew(enc, "ink_add", {B * N_EMBD, 0, 0, 0, 0}, {b_ds_cur, b_ds_o, b_ds_cur});
+            bar();
+            ds_rmsnorm(enc, b_ds_cur, 0, l.ffn_norm, b_ds_x, 0, N_EMBD, B, ds_eps);
+            bar();
+            ds_proj(enc, l.gate, b_ds_x, B, b_ds_gate);
+            ds_proj(enc, l.up,   b_ds_x, B, b_ds_up);
+            bar();
+            ew(enc, "ink_silu_mul", {B * ds_ff, 0, 0, 0, 0}, {b_ds_gate, b_ds_up, b_ds_gate});
+            bar();
+            ds_proj(enc, l.down, b_ds_gate, B, b_ds_o);
+            bar();
+            ew(enc, "ink_add", {B * N_EMBD, 0, 0, 0, 0}, {b_ds_cur, b_ds_o, b_ds_cur});
+            bar();
+        }
+        ds_rmsnorm(enc, b_ds_cur, 0, ds_out_norm, b_ds_x, 0, N_EMBD, B, ds_eps);
+        bar();
+        // Uncapped base LM-head logits on draft slots [1..K_draft] (written into b_logits[0..K_draft-1])
+        if (b_shrt != nil && output.type == GGML_TYPE_Q3_K) {
+            lm_head_shrt(enc, b_ds_x, (size_t) N_EMBD * 4, K_draft, 0.0f);
+        } else {
+            mv_batch_ggml(enc, output.type, output.ne[0], output.ne[1], res, output.off, b_ds_x, (size_t) N_EMBD * 4, K_draft, b_logits, 0, 0.0f, n_vocab_pad);
+        }
+        end_wait();
+        const double tg1 = now_s();
+        ds_t_draft_gpu += (tg1 - tg0);
+
+        // 3. Markov RNN head across draft slots i = 0 .. K_draft-1 (evaluates markov_w2 over SHRT shortlist or top-2048!)
+        const int R = ds_markov_rank;
+        const int n_joint = 2 * R + 2 * N_EMBD;
+        std::vector<float> state(R, 0.0f), w1_prev(R, 0.0f), joint_in(n_joint, 0.0f), joint_out(3 * R, 0.0f), markov(R, 0.0f);
+        const float * f_rnn  = (const float *) b_ds_f_rnn.contents;
+        const float * hid_all = (const float *) b_ds_x.contents;
+        const uint16_t * jp_w = (const uint16_t *)((const uint8_t *) ds_res.contents + ds_joint_proj.off);
+        const float    * jp_b = ds_joint_proj_b.ok() ? (const float *)((const uint8_t *) ds_res.contents + ds_joint_proj_b.off) : nullptr;
+        const float    * w2_b = ds_markov_w2_b.ok()  ? (const float *)((const uint8_t *) ds_res.contents + ds_markov_w2_b.off)  : nullptr;
+        const uint8_t  * w1_base = (const uint8_t *) ds_mmap + ds_w1_off;
+        const uint8_t  * w2_base = (const uint8_t *) ds_mmap + ds_w2_off;
+        const bool use_shrt_cands = (b_shrt != nil && output.type == GGML_TYPE_Q3_K);
+        const int32_t * shrt_ids = use_shrt_cands ? (const int32_t *) b_shrt_ids.contents : nullptr;
+        std::vector<int> fallback_cands;
+
+        int32_t prev = std::max(0, std::min(n_vocab - 1, anchor_tok));
+        for (int i = 0; i < K_draft; ++i) {
+            // Read 1 row of markov_w1 (BF16, 512 bytes)
+            const uint16_t * w1r = (const uint16_t *)(w1_base + (uint64_t) prev * ds_w1_row);
+            for (int r = 0; r < R; ++r) w1_prev[r] = bf16_to_f32(w1r[r]);
+
+            memcpy(joint_in.data(),             state.data(),                     R * 4);
+            memcpy(joint_in.data() + R,         w1_prev.data(),                   R * 4);
+            memcpy(joint_in.data() + 2 * R,     hid_all + (size_t)(i + 1) * N_EMBD, N_EMBD * 4);
+            memcpy(joint_in.data() + 2 * R + N_EMBD, f_rnn,                       N_EMBD * 4);
+
+            // joint_out[3*R] = jp_w (F16) @ joint_in + jp_b
+            for (int o = 0; o < 3 * R; ++o) {
+                const uint16_t * row = jp_w + (size_t) o * n_joint;
+                float s = jp_b ? jp_b[o] : 0.0f;
+#if INK_ARM_NEON_FP16
+                float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+                for (int j = 0; j < n_joint; j += 8) {
+                    float16x8_t wh = vld1q_f16((const __fp16 *)(row + j));
+                    acc0 = vfmaq_f32(acc0, vcvt_f32_f16(vget_low_f16(wh)),  vld1q_f32(joint_in.data() + j));
+                    acc1 = vfmaq_f32(acc1, vcvt_f32_f16(vget_high_f16(wh)), vld1q_f32(joint_in.data() + j + 4));
+                }
+                s += vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+                for (int j = 0; j < n_joint; ++j) s += ggml_fp16_to_fp32(row[j]) * joint_in[j];
+#endif
+                joint_out[o] = s;
+            }
+            for (int r = 0; r < R; ++r) {
+                const float g = 1.0f / (1.0f + expf(-joint_out[r]));
+                const float c = tanhf(joint_out[R + r]);
+                state[r]  = g * state[r] + (1.0f - g) * c;
+                markov[r] = tanhf(joint_out[2 * R + r]);
+            }
+
+            const float * base_lg = (const float *) b_logits.contents + (size_t) i * n_vocab_pad;
+            const int32_t * cand_ptr = nullptr;
+            int n_cand = 0;
+            if (use_shrt_cands) {
+                cand_ptr = shrt_ids + (size_t) i * shrt_K;
+                n_cand   = shrt_K;
+            } else {
+                // Take top-2048 of base_lg
+                fallback_cands.resize(n_vocab);
+                for (int v = 0; v < n_vocab; ++v) fallback_cands[v] = v;
+                n_cand = std::min(2048, n_vocab);
+                std::partial_sort(fallback_cands.begin(), fallback_cands.begin() + n_cand, fallback_cands.end(),
+                                  [&](int a, int b) { return base_lg[a] > base_lg[b]; });
+                cand_ptr = fallback_cands.data();
+            }
+
+            int best_tok = 0;
+            float best_sc = -1e30f;
+            for (int ci = 0; ci < n_cand; ++ci) {
+                const int v = cand_ptr[ci];
+                if (v < 0 || v >= n_vocab) continue;
+                const uint16_t * w2r = (const uint16_t *)(w2_base + (uint64_t) v * ds_w2_row);
+                float bias = w2_b ? w2_b[v] : 0.0f;
+#if INK_ARM_NEON_FP16
+                float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+                for (int r = 0; r < R; r += 8) {
+                    uint16x8_t b16 = vld1q_u16(w2r + r);
+                    float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b16), 16));
+                    float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b16), 16));
+                    acc0 = vfmaq_f32(acc0, f0, vld1q_f32(markov.data() + r));
+                    acc1 = vfmaq_f32(acc1, f1, vld1q_f32(markov.data() + r + 4));
+                }
+                bias += vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+                for (int r = 0; r < R; ++r) bias += bf16_to_f32(w2r[r]) * markov[r];
+#endif
+                const float sc = base_lg[v] + bias;
+                if (sc > best_sc) { best_sc = sc; best_tok = v; }
+            }
+            prev = best_tok;
+            out_tokens[i] = best_tok;
+        }
+        ds_t_markov += (now_s() - tg1);
+        ds_n_drafts++;
+        return K_draft;
     }
 
     // ---------------------------------------------------------- metal helpers
@@ -1097,12 +1586,17 @@ struct Engine::Impl {
         }
         if (const char * sm = getenv("INK_SKIP_MOE_MASK"))   skip_moe_mask   = strtoull(sm, nullptr, 0);
         if (const char * sv = getenv("INK_SKIP_VISIT_MASK")) skip_visit_mask = strtoull(sv, nullptr, 0);
+        if (const char * dp = getenv("INK_DSPARK_MODEL")) {
+            if (!load_dspark(dp, err)) return false;
+        }
         reset();
         return true;
     }
 
     void reset() {
         n_past = 0;
+        ds_pos = 0;
+        ds_last_T = 0;
         memset(hist.contents, 0, hist.length);
         for (auto & gr : groups) gr.core_fill = 0;
         for (int i = 0; i < N_PHYS; ++i) prev_top0[i] = -1;
@@ -2232,6 +2726,12 @@ struct Engine::Impl {
                     cpu_t_compute * 1e3 / nt, cpu_t_wait_gpu * 1e3 / nt, cpu_t_lm * 1e3 / nt,
                     (unsigned long long) cpu_rescue_ram, (unsigned long long) cpu_rescue_ssd, cpu_t_rescue_io * 1e3 / nt);
         }
+        if (ds_n_drafts > 0) {
+            const double nd = (double) ds_n_drafts;
+            fprintf(stderr, "dspark (%llu drafts): gpu %.2f ms/draft, markov %.2f ms/draft, inject %.2f ms/draft (total %.2f ms/draft)\n",
+                    (unsigned long long) ds_n_drafts, ds_t_draft_gpu * 1e3 / nd, ds_t_markov * 1e3 / nd,
+                    ds_t_inject * 1e3 / nd, (ds_t_draft_gpu + ds_t_markov + ds_t_inject) * 1e3 / nd);
+        }
         if (!pg_study) return;
         fprintf(stderr, "pregate K=%d: next-visit misses caught %llu/%llu = %.1f%%; predictions used %.1f%%, uncached %.1f%% (avg %.2f reads/visit)\n", pg_K,
                 (unsigned long long) pg_miss_caught, (unsigned long long) pg_miss, 100.0 * pg_miss_caught / std::max<uint64_t>(1, pg_miss),
@@ -2884,8 +3384,21 @@ struct Engine::Impl {
             begin();
         };
         if (cal_mode) append_fp16(b_cur, cal_emb);
+        auto maybe_ds_tap = [&](int ord, id<MTLBuffer> src_b) {
+            if (!ds_active || cal_mode) return;
+            for (int m = 0; m < 4; ++m) {
+                if (ds_tap_ord[m] == ord) {
+                    copy(enc, src_b, 0, b_ds_taps, (size_t) m * T * N_EMBD * 4, T * N_EMBD);
+                    bar();
+                }
+            }
+        };
+        int exec_ord = 0;
         std::vector<int> blocks;
-        for (int il = 0; il < CORE_START; ++il) layer(il, il, T, blocks, nullptr, -1);
+        for (int il = 0; il < CORE_START; ++il) {
+            layer(il, il, T, blocks, nullptr, -1);
+            maybe_ds_tap(exec_ord++, b_cur);
+        }
         copy(enc, b_cur, 0, b_prelude, 0, T * N_EMBD);
         bar();
         if (cal_mode) append_fp16(b_cur, cal_pre);
@@ -2904,17 +3417,22 @@ struct Engine::Impl {
             for (int ip = CORE_START; ip < CORE_END; ++ip) {
                 const int il = pass == 0 ? ip : N_PHYS + (pass - 1) * (CORE_END - CORE_START) + (ip - CORE_START);
                 layer(il, ip, T, blocks, pass == 0 ? nullptr : &bank, bank_out);
+                maybe_ds_tap(exec_ord++, b_cur);
             }
             if (cal_mode && pass == 0) append_fp16(b_cur, cal_p0);
             if (cal_mode && pass == 1) append_fp16(b_cur, cal_p1);
         }
-        for (int il = CORE_END; il < N_PHYS; ++il) layer(il, il, T, blocks, nullptr, -1);
+        for (int il = CORE_END; il < N_PHYS; ++il) {
+            layer(il, il, T, blocks, nullptr, -1);
+            maybe_ds_tap(exec_ord++, b_cur);
+        }
         tag("output_mix");
         {
             std::vector<int> stt = blocks; stt.push_back(arena_add(b_cur, T, ARENA_TMP));
             bar();
             mix(enc, stt, res, output_res_query.off, 1, T, b_x, 3);
             bar();
+            maybe_ds_tap(48, b_x);
             rmsnorm(enc, b_x, 0, &output_norm, 1, b_x, 0, N_EMBD, T, eps);
             bar();
             if (cal_mode) append_fp16(b_x, cal_fin);
@@ -3100,7 +3618,12 @@ struct Engine::Impl {
         }
         if (prof) prof_report();
         if (dump) { dumpbuf("result_norm", b_x, (size_t) T * N_EMBD); if (want_logits) dumpbuf("result_output", b_logits, n_vocab); }
+        ds_last_T = T;
+        const int prev_past = n_past;
         n_past += T;
+        if (ds_active && !verify_mode && !cal_mode) {
+            dspark_inject(T, prev_past);
+        }
         st.tokens += T;
         st.t_total += now_s() - t0;
         return want_logits ? (const float *) b_logits.contents : nullptr;
@@ -4017,6 +4540,9 @@ struct Engine::Impl {
             memcpy(hist.contents, (uint8_t *) b_hist_trace.contents + (size_t)(n_keep - 1) * hist.length, hist.length);
         }
     }
+    void dspark_commit(int n_accepted) {
+        if (ds_active && n_accepted > 0) dspark_inject(n_accepted, last_verify_pos0);
+    }
 
     const float * eval(const int32_t * tokens, int n, bool want_logits) {
         if (prof) prof_t.clear();
@@ -4089,6 +4615,10 @@ struct Engine::Impl {
         }
         return true;
     }
+    ~Impl() {
+        if (ds_mmap) { munmap(ds_mmap, ds_mmap_len); ds_mmap = nullptr; }
+        if (ds_fd >= 0) { close(ds_fd); ds_fd = -1; }
+    }
 };
 
 Engine::Engine() : p(new Impl) {}
@@ -4098,6 +4628,9 @@ void Engine::reset() { p->reset(); }
 const float * Engine::eval(const int32_t * t, int n, bool want_logits) { return p->eval(t, n, want_logits); }
 const float * Engine::eval_verify(const int32_t * t, int T) { return p->eval_verify(t, T); }
 void Engine::rollback(int n_keep) { p->rollback(n_keep); }
+bool Engine::has_dspark() const { return p->ds_active; }
+int  Engine::dspark_draft(int32_t anchor_tok, int K_draft, int32_t * out_tokens) { return p->dspark_draft(anchor_tok, K_draft, out_tokens); }
+void Engine::dspark_commit(int n_accepted) { p->dspark_commit(n_accepted); }
 int Engine::n_vocab() const { return p->n_vocab; }
 int Engine::n_vocab_pad() const { return p->n_vocab_pad; }
 int Engine::pos() const { return p->n_past; }
