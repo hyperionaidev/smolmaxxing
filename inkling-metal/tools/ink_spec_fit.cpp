@@ -54,41 +54,6 @@ static bool sym_top_eigs(std::vector<float> & A, int D, int R, std::vector<float
     return true;
 }
 
-// Symmetric matrix power C^p via eigendecomposition (A is D x D row-major symmetric; returns D x D row-major)
-static bool sym_mat_pow(const std::vector<float> & C, int D, float power, float reg_rel, std::vector<float> & out) {
-    std::vector<float> A(C);
-    double tr = 0.0;
-    for (int i = 0; i < D; ++i) tr += A[(size_t) i * D + i];
-    const float reg = (float)(reg_rel * tr / D);
-    for (int i = 0; i < D; ++i) A[(size_t) i * D + i] += reg;
-
-    char jobz = 'V', uplo = 'U';
-    __LAPACK_int n = D, lda = D, info = 0;
-    std::vector<float> w(D);
-    float work_q = 0;
-    __LAPACK_int lwork = -1;
-    ssyev_(&jobz, &uplo, &n, A.data(), &lda, w.data(), &work_q, &lwork, &info);
-    if (info != 0) return false;
-    lwork = (__LAPACK_int) work_q;
-    std::vector<float> work(lwork);
-    ssyev_(&jobz, &uplo, &n, A.data(), &lda, w.data(), work.data(), &lwork, &info);
-    if (info != 0) return false;
-
-    // A columns are eigenvectors Q[:, j]. Compute Q * diag(w^power) * Q^T
-    std::vector<float> Qs((size_t) D * D);
-    for (int j = 0; j < D; ++j) {
-        const float lam = std::max(w[j], reg * 0.5f);
-        const float sp = powf(lam, power);
-        const float * col = A.data() + (size_t) j * D;
-        float * dst = Qs.data() + (size_t) j * D;
-        for (int i = 0; i < D; ++i) dst[i] = col[i] * sp;
-    }
-    out.assign((size_t) D * D, 0.0f);
-    // In column-major: out = Qs * A^T (symmetric, so col-major == row-major!)
-    cblas_sgemm(CblasColMajor, CblasNoTrans, CblasTrans, D, D, D, 1.0f, Qs.data(), D, A.data(), D, 0.0f, out.data(), D);
-    return true;
-}
-
 // Solve ridge regression: min_W ||X W - Y||_F^2 + lambda ||W||_F^2
 // X: [N, Din] row-major, Y: [N, Dout] row-major -> W_T: [Dout, Din] row-major (so y_hat = W_T @ x)
 static bool solve_ridge(const float * X, const float * Y, int N, int Din, int Dout, float lambda,
@@ -298,32 +263,28 @@ int main(int argc, char ** argv) {
         for (int j = 0; j < i; ++j) C_x[(size_t) i * D + j] = C_x[(size_t) j * D + i];
 
     const int MAX_R = 128;
-    // Method 0: Pure Activation PCA (top-128 eigenvectors of C_x)
+    // Method 0: Pure Activation PCA (top-128 orthonormal eigenvectors of C_x)
     std::vector<float> pca_evals, pca_V; // pca_V: [MAX_R x D]
     {
         std::vector<float> C_tmp(C_x);
         if (!sym_top_eigs(C_tmp, D, MAX_R, pca_evals, pca_V)) { fprintf(stderr, "PCA eigs failed\n"); return 1; }
     }
-    // Method 1: Activation-Weighted SVD (M = C^{1/2} G_W C^{1/2})
-    std::vector<float> wsvd_evals, wsvd_V_proj, wsvd_U_basis; // V_proj: [MAX_R x D], U_basis: [MAX_R x D] (so U_R = W * U_basis^T)
+    // Method 1: Pure Weight-SVD (top-128 orthonormal eigenvectors of G_W = W^T W — 100% corpus-independent, zero overfitting!)
+    std::vector<float> svd_evals, svd_V; // svd_V: [MAX_R x D]
     {
-        std::vector<float> C_half, C_invhalf;
-        if (!sym_mat_pow(C_x, D,  0.5f, 1e-3f, C_half) ||
-            !sym_mat_pow(C_x, D, -0.5f, 1e-3f, C_invhalf)) {
-            fprintf(stderr, "C_x matrix power failed\n"); return 1;
-        }
-        std::vector<float> tmp((size_t) D * D), M((size_t) D * D);
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, D, D, D, 1.0f, C_half.data(), D, G_W.data(), D, 0.0f, tmp.data(), D);
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, D, D, D, 1.0f, tmp.data(), D, C_half.data(), D, 0.0f, M.data(), D);
-        for (int i = 0; i < D; ++i)
-            for (int j = 0; j < i; ++j) { float avg = 0.5f * (M[(size_t)i*D+j] + M[(size_t)j*D+i]); M[(size_t)i*D+j] = M[(size_t)j*D+i] = avg; }
-        std::vector<float> Q_R;
-        if (!sym_top_eigs(M, D, MAX_R, wsvd_evals, Q_R)) { fprintf(stderr, "WSVD eigs failed\n"); return 1; }
-        // V_proj = Q_R * C^{-1/2} [MAX_R x D], U_basis = Q_R * C^{1/2} [MAX_R x D]
-        wsvd_V_proj.resize((size_t) MAX_R * D);
-        wsvd_U_basis.resize((size_t) MAX_R * D);
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, MAX_R, D, D, 1.0f, Q_R.data(), D, C_invhalf.data(), D, 0.0f, wsvd_V_proj.data(), D);
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, MAX_R, D, D, 1.0f, Q_R.data(), D, C_half.data(), D, 0.0f, wsvd_U_basis.data(), D);
+        std::vector<float> G_tmp(G_W);
+        if (!sym_top_eigs(G_tmp, D, MAX_R, svd_evals, svd_V)) { fprintf(stderr, "Weight-SVD eigs failed\n"); return 1; }
+    }
+    // Method 2: Orthonormal Hybrid (0.65 * C_x/tr(C_x) + 0.35 * G_W/tr(G_W)) — orthonormal, zero C^{-1/2} nullspace blowup!
+    std::vector<float> hyb_evals, hyb_V; // hyb_V: [MAX_R x D]
+    {
+        double tr_c = 0.0, tr_g = 0.0;
+        for (int i = 0; i < D; ++i) { tr_c += C_x[(size_t) i * D + i]; tr_g += G_W[(size_t) i * D + i]; }
+        const float sc_c = tr_c > 0.0 ? (float)(0.65 / tr_c) : 0.0f;
+        const float sc_g = tr_g > 0.0 ? (float)(0.35 / tr_g) : 0.0f;
+        std::vector<float> M_hyb((size_t) D * D);
+        for (size_t idx = 0; idx < (size_t) D * D; ++idx) M_hyb[idx] = sc_c * C_x[idx] + sc_g * G_W[idx];
+        if (!sym_top_eigs(M_hyb, D, MAX_R, hyb_evals, hyb_V)) { fprintf(stderr, "Hybrid eigs failed\n"); return 1; }
     }
 
     // Helper: compute U_full [Vp x MAX_R] = W_q3k * U_basis^T in chunks, then evaluate ranks R in {48, 64, 96, 128}
@@ -336,10 +297,14 @@ int main(int argc, char ** argv) {
             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, nr, MAX_R, D,
                         1.0f, q3d_chunk.data(), D, U_basis.data(), D, 0.0f, U_full.data() + (size_t) r0 * MAX_R, MAX_R);
         }
-        // Compute Z_val [n_val x MAX_R] = X_val * V_proj^T
+        // Compute Z_val [n_val x MAX_R] = X_val * V_proj^T (with FP16 V_proj round-trip matching runtime!)
+        std::vector<uint16_t> V_fp16((size_t) MAX_R * D);
+        std::vector<float>    V_rt((size_t) MAX_R * D);
+        f32_to_fp16_vec(V_proj.data(), V_fp16.data(), V_fp16.size());
+        fp16_to_f32_vec(V_fp16.data(), V_rt.data(), V_rt.size());
         std::vector<float> Z_val((size_t) n_val * MAX_R);
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n_val, MAX_R, D,
-                    1.0f, X_val, D, V_proj.data(), D, 0.0f, Z_val.data(), MAX_R);
+                    1.0f, X_val, D, V_rt.data(), D, 0.0f, Z_val.data(), MAX_R);
 
         for (int R : {48, 64, 96, 128}) {
             // Quantize U[:, 0..R) to int8 per-row + FP16 scale (exact runtime format!)
@@ -371,7 +336,7 @@ int main(int argc, char ** argv) {
                         1.0f, Z_r.data(), R, U_deq.data(), R, 0.0f, L_hat.data(), V);
 
             const int Ks[] = {512, 1024, 2048, 4096};
-            int rec1[4] = {}, rec128[4] = {};
+            int rec1[4] = {}, am_ok[4] = {}, rec128[4] = {};
             double kl_sum[4] = {}, nll_diff_sum[4] = {};
             std::vector<int> ord(V);
             std::vector<uint8_t> in_k(V, 0);
@@ -390,6 +355,9 @@ int main(int argc, char ** argv) {
                     for (int j = prev_k; j < K; ++j) { comb[ord[j]] = le[ord[j]]; in_k[ord[j]] = 1; }
                     prev_k = K;
                     if (in_k[val_ref[t].argmax]) rec1[ki]++;
+                    int cam = 0;
+                    for (int v = 1; v < V; ++v) if (comb[v] > comb[cam]) cam = v;
+                    if (cam == val_ref[t].argmax) am_ok[ki]++;
                     int hit128 = 0;
                     for (int m = 0; m < 128; ++m) hit128 += in_k[val_ref[t].top_id[m]];
                     rec128[ki] += hit128;
@@ -420,10 +388,12 @@ int main(int argc, char ** argv) {
                 for (int j = 0; j < 4096; ++j) in_k[ord[j]] = 0;
             }
             const double size_mib = ((size_t) R * D * 2 + (size_t) Vp * R + (size_t) Vp * 2) / 1048576.0;
-            printf("%-5s R=%3d (%5.1f MiB) | Top1-Rec: @512=%5.1f%% @1024=%5.1f%% @2048=%5.1f%% @4096=%5.1f%% | Top128@2048=%5.1f%% | KL@2048=%.5f | |dNLL|@2048=%.4f\n",
+            printf("%-5s R=%3d (%5.1f MiB) | Top1(comb): @512=%5.1f%% @1024=%5.1f%% @2048=%5.1f%% | Top128@1024=%5.1f%% | KL@512/1k/2k=%.4f/%.4f/%.5f | |dNLL|@512/1k/2k=%.4f/%.4f/%.4f\n",
                    name, R, size_mib,
-                   100.0 * rec1[0] / n_val, 100.0 * rec1[1] / n_val, 100.0 * rec1[2] / n_val, 100.0 * rec1[3] / n_val,
-                   100.0 * rec128[2] / (n_val * 128.0), kl_sum[2] / n_val, nll_diff_sum[2] / std::max(1, n_val - 1));
+                   100.0 * am_ok[0] / n_val, 100.0 * am_ok[1] / n_val, 100.0 * am_ok[2] / n_val,
+                   100.0 * rec128[1] / (n_val * 128.0),
+                   kl_sum[0] / n_val, kl_sum[1] / n_val, kl_sum[2] / n_val,
+                   nll_diff_sum[0] / std::max(1, n_val - 1), nll_diff_sum[1] / std::max(1, n_val - 1), nll_diff_sum[2] / std::max(1, n_val - 1));
 
             if (R == save_R && !save_path.empty()) {
                 ink_spec::ShrtHeader sh{};
@@ -434,7 +404,7 @@ int main(int argc, char ** argv) {
                 sh.n_embd      = (uint32_t) D;
                 sh.n_vocab     = (uint32_t) V;
                 sh.n_vocab_pad = (uint32_t) Vp;
-                sh.default_K   = 2048;
+                sh.default_K   = 1024;
                 sh.v_off       = align64(sizeof(sh));
                 const size_t v_bytes  = (size_t) R * D * sizeof(uint16_t);
                 sh.u_off       = align64(sh.v_off + v_bytes);
@@ -446,9 +416,7 @@ int main(int argc, char ** argv) {
 
                 std::vector<uint8_t> blob(total, 0);
                 memcpy(blob.data(), &sh, sizeof(sh));
-                std::vector<uint16_t> V_h((size_t) R * D);
-                f32_to_fp16_vec(V_proj.data(), V_h.data(), V_h.size());
-                memcpy(blob.data() + sh.v_off, V_h.data(), v_bytes);
+                memcpy(blob.data() + sh.v_off, V_fp16.data(), v_bytes);
                 memcpy(blob.data() + sh.u_off, U_q8.data(), u_bytes);
                 memcpy(blob.data() + sh.u_sc_off, U_sc_h.data(), sc_bytes);
 
@@ -456,15 +424,16 @@ int main(int argc, char ** argv) {
                 if (sf) {
                     fwrite(blob.data(), 1, blob.size(), sf);
                     fclose(sf);
-                    printf("  -> wrote %s (%.2f MiB)\n", save_path.c_str(), blob.size() / 1048576.0);
+                    printf("  -> wrote %s (%.2f MiB, R=%d, default_K=%u)\n", save_path.c_str(), blob.size() / 1048576.0, R, sh.default_K);
                 }
             }
         }
     };
 
-    const int save_R = getenv("INK_SHRT_R") ? atoi(getenv("INK_SHRT_R")) : 64;
-    eval_shrt_method("PCA",  pca_V,       pca_V,        save_R, out_dir + "/shrt_pca.bin");
-    eval_shrt_method("WSVD", wsvd_V_proj, wsvd_U_basis, save_R, out_dir + "/shrt_wsvd.bin");
+    const int save_R = getenv("INK_SHRT_R") ? atoi(getenv("INK_SHRT_R")) : 96;
+    eval_shrt_method("PCA", pca_V, pca_V, save_R, out_dir + "/shrt_pca.bin");
+    eval_shrt_method("SVD", svd_V, svd_V, save_R, out_dir + "/shrt_svd.bin");
+    eval_shrt_method("HYB", hyb_V, hyb_V, save_R, out_dir + "/shrt_hyb.bin");
 
     // ------------------------------------------------------------------
     // PART B: Calibrated Lossless Drafters (DRFT) Sweep
