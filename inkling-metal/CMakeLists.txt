@@ -64,3 +64,6 @@ target_link_libraries(ink-spec-fit PRIVATE ggml-base "-framework Accelerate")
 
 add_executable(ink-tok tools/ink_tok.cpp)
 link_llama(ink-tok)
+
+add_executable(ink-vcfg-gen tools/ink_vcfg_gen.cpp)
+target_include_directories(ink-vcfg-gen PRIVATE src)
