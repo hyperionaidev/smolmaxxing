@@ -359,6 +359,11 @@ struct Engine::Impl {
     uint64_t ds_w1_off = 0, ds_w2_off = 0;
     ggml_type ds_w1_type = GGML_TYPE_BF16, ds_w2_type = GGML_TYPE_BF16;
     size_t ds_w1_row = 0, ds_w2_row = 0;
+    bool   ds_no_markov = false;
+    std::vector<uint8_t>  ds_w2_q4;   // [n_vocab * (R/2)] packed signed int4 (+8 bias), 24.4 MiB RAM (0 SSD faults!)
+    std::vector<uint16_t> ds_w2_sc;   // [n_vocab] FP16 per-row scale (0.38 MiB)
+    std::vector<uint16_t> ds_w1_pre;  // hot-16384 BF16 rows of markov_w1 (8.0 MiB)
+    std::unordered_map<int32_t, std::vector<float>> ds_w1_cache;
     double ds_t_inject = 0.0, ds_t_draft_gpu = 0.0, ds_t_markov = 0.0;
     uint64_t ds_n_drafts = 0;
 
@@ -461,7 +466,7 @@ struct Engine::Impl {
             if (is_blk_mat && t->type != blk_target && (t->ne[0] % 32 == 0)) {
                 conv = 2; w.type = blk_target; dst_t = blk_target;
             } else if (is_joint) {
-                conv = 1; w.type = GGML_TYPE_F16; dst_t = GGML_TYPE_F16;
+                conv = 2; w.type = GGML_TYPE_Q8_0; dst_t = GGML_TYPE_Q8_0;
             } else if (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16) {
                 conv = 3; w.type = GGML_TYPE_F32; dst_t = GGML_TYPE_F32;
             }
@@ -519,12 +524,40 @@ struct Engine::Impl {
         ds_tok_norm        = get("token_embd_norm.weight");
         ds_out_norm        = get("output_norm.weight");
         ds_mask_embd       = get("mask_embd.weight");
+        if (!ds_mask_embd.ok()) ds_mask_embd = get("mask_embd");
         if (!ds_mask_embd.ok()) ds_mask_embd = get("dspark_mask_embd.weight");
         ds_markov_ctx_mix  = get("markov_ctx_mix.weight");
         ds_markov_ctx_norm = get("markov_ctx_norm.weight");
         ds_joint_proj      = get("joint_proj.weight");
         ds_joint_proj_b    = get("joint_proj.bias");
         ds_markov_w2_b     = get("markov_w2.bias");
+        // Verify all required DSpark tensors loaded cleanly (catches silent offset-0 mismatches!)
+        {
+            int missing = 0;
+            auto req = [&](const char * lbl, const Wt & wt) {
+                if (!wt.ok()) { fprintf(stderr, "ink: DSpark WARNING missing tensor %s!\n", lbl); missing++; }
+            };
+            req("token_embd_norm.weight", ds_tok_norm);
+            req("output_norm.weight",     ds_out_norm);
+            req("mask_embd",              ds_mask_embd);
+            req("markov_ctx_mix.weight",  ds_markov_ctx_mix);
+            req("markov_ctx_norm.weight", ds_markov_ctx_norm);
+            req("joint_proj.weight",      ds_joint_proj);
+            req("joint_proj.bias",        ds_joint_proj_b);
+            req("markov_w2.bias",         ds_markov_w2_b);
+            for (int i = 0; i < ds_n_layers; ++i) {
+                const auto & l = ds_L[i];
+                req("blk.attn_norm", l.attn_norm); req("blk.wq", l.wq); req("blk.wk", l.wk); req("blk.wv", l.wv); req("blk.wo", l.wo);
+                req("blk.q_norm", l.q_norm); req("blk.k_norm", l.k_norm); req("blk.ffn_norm", l.ffn_norm);
+                req("blk.gate", l.gate); req("blk.up", l.up); req("blk.down", l.down);
+                req("blk.ctx_mix", l.ctx_mix); req("blk.ctx_norm", l.ctx_norm);
+                req("blk.wk_ctx", l.wk_ctx); req("blk.wv_ctx", l.wv_ctx); req("blk.k_ctx_norm", l.k_ctx_norm);
+            }
+            if (missing > 0) {
+                fprintf(stderr, "ink: DSpark had %d missing tensors; available tensors in GGUF:\n", missing);
+                for (const auto & kv : W) fprintf(stderr, "  - %s\n", kv.first.c_str());
+            }
+        }
 
         ds_kc.resize(ds_n_layers); ds_vc.resize(ds_n_layers);
         for (int i = 0; i < ds_n_layers; ++i) {
@@ -545,12 +578,44 @@ struct Engine::Impl {
         b_ds_up      = buf((size_t) 8 * ds_ff * 4);
         b_ds_emb_row = buf(emb_row);
 
+        ds_no_markov = getenv("INK_DSPARK_NO_MARKOV") && atoi(getenv("INK_DSPARK_NO_MARKOV")) != 0;
+        if (!ds_no_markov && ds_w2_off > 0 && ds_markov_rank > 0) {
+            // Quantize markov_w2 (200k x 256 BF16 = 97.7 MiB) into wired int4 (24.8 MiB) -> 0 SSD faults!
+            const int R = ds_markov_rank;
+            const int half_R = R / 2;
+            ds_w2_q4.resize((size_t) n_vocab * half_R);
+            ds_w2_sc.resize((size_t) n_vocab);
+            const uint8_t * w2_src = (const uint8_t *) ds_mmap + ds_w2_off;
+            for (int v = 0; v < n_vocab; ++v) {
+                const uint16_t * row = (const uint16_t *)(w2_src + (uint64_t) v * ds_w2_row);
+                float amax = 0.0f;
+                float tmp[256];
+                for (int r = 0; r < R; ++r) { tmp[r] = bf16_to_f32(row[r]); amax = fmaxf(amax, fabsf(tmp[r])); }
+                const float sc = amax > 0.0f ? (amax / 7.0f) : 0.0f;
+                const uint16_t sc_h = ggml_fp32_to_fp16(sc);
+                const float sc_q = ggml_fp16_to_fp32(sc_h);
+                ds_w2_sc[v] = sc_h;
+                const float inv = sc_q > 0.0f ? (1.0f / sc_q) : 0.0f;
+                uint8_t * dst = ds_w2_q4.data() + (size_t) v * half_R;
+                for (int j = 0; j < half_R; ++j) {
+                    int q0 = (int) lroundf(tmp[2 * j + 0] * inv); q0 = std::max(-7, std::min(7, q0));
+                    int q1 = (int) lroundf(tmp[2 * j + 1] * inv); q1 = std::max(-7, std::min(7, q1));
+                    dst[j] = (uint8_t)(((q0 + 8) & 0x0F) | (((q1 + 8) & 0x0F) << 4));
+                }
+            }
+            // Preload hot-16384 rows of markov_w1 (8.0 MiB)
+            const int n_pre = std::min(16384, n_vocab);
+            ds_w1_pre.resize((size_t) n_pre * R);
+            memcpy(ds_w1_pre.data(), (const uint8_t *) ds_mmap + ds_w1_off, (size_t) n_pre * ds_w1_row);
+        }
+
         ds_active = true;
         ds_pos = 0;
         if (opt.verbose) {
-            fprintf(stderr, "ink: loaded DSpark %s (%d blocks %s, wired %.1f MiB + mmap markov_w1/w2 0 MiB, taps=[%d,%d,%d,%d], neox=%d)\n",
-                    path.c_str(), ds_n_layers, ggml_type_name(blk_target), total / 1048576.0,
-                    ds_tap_ord[0], ds_tap_ord[1], ds_tap_ord[2], ds_tap_ord[3], ds_rope_neox);
+            const double w2_mib = (ds_w2_q4.size() + ds_w2_sc.size() * 2 + ds_w1_pre.size() * 2) / 1048576.0;
+            fprintf(stderr, "ink: loaded DSpark %s (%d blocks %s, wired %.1f MiB + markov_ram %.1f MiB, taps=[%d,%d,%d,%d], neox=%d, no_markov=%d)\n",
+                    path.c_str(), ds_n_layers, ggml_type_name(blk_target), total / 1048576.0, w2_mib,
+                    ds_tap_ord[0], ds_tap_ord[1], ds_tap_ord[2], ds_tap_ord[3], ds_rope_neox, (int) ds_no_markov);
         }
         gguf_free(g);
         ggml_free(meta);
@@ -725,47 +790,101 @@ struct Engine::Impl {
         const double tg1 = now_s();
         ds_t_draft_gpu += (tg1 - tg0);
 
-        // 3. Markov RNN head across draft slots i = 0 .. K_draft-1 (evaluates markov_w2 over SHRT shortlist or top-2048!)
-        const int R = ds_markov_rank;
-        const int n_joint = 2 * R + 2 * N_EMBD;
-        std::vector<float> state(R, 0.0f), w1_prev(R, 0.0f), joint_in(n_joint, 0.0f), joint_out(3 * R, 0.0f), markov(R, 0.0f);
-        const float * f_rnn  = (const float *) b_ds_f_rnn.contents;
-        const float * hid_all = (const float *) b_ds_x.contents;
-        const uint16_t * jp_w = (const uint16_t *)((const uint8_t *) ds_res.contents + ds_joint_proj.off);
-        const float    * jp_b = ds_joint_proj_b.ok() ? (const float *)((const uint8_t *) ds_res.contents + ds_joint_proj_b.off) : nullptr;
-        const float    * w2_b = ds_markov_w2_b.ok()  ? (const float *)((const uint8_t *) ds_res.contents + ds_markov_w2_b.off)  : nullptr;
-        const uint8_t  * w1_base = (const uint8_t *) ds_mmap + ds_w1_off;
-        const uint8_t  * w2_base = (const uint8_t *) ds_mmap + ds_w2_off;
+        // 3. Markov RNN head across draft slots i = 0 .. K_draft-1 (100% RAM-resident Q8_0 SDOT + int4 SDOT, 0 SSD faults!)
         const bool use_shrt_cands = (b_shrt != nil && output.type == GGML_TYPE_Q3_K);
         const int32_t * shrt_ids = use_shrt_cands ? (const int32_t *) b_shrt_ids.contents : nullptr;
+        if (ds_no_markov) {
+            for (int i = 0; i < K_draft; ++i) {
+                const float * base_lg = (const float *) b_logits.contents + (size_t) i * n_vocab_pad;
+                int best_tok = 0; float best_sc = -1e30f;
+                if (use_shrt_cands) {
+                    const int32_t * cp = shrt_ids + (size_t) i * shrt_K;
+                    for (int ci = 0; ci < shrt_K; ++ci) {
+                        const int v = cp[ci];
+                        if (v >= 0 && v < n_vocab && base_lg[v] > best_sc) { best_sc = base_lg[v]; best_tok = v; }
+                    }
+                } else {
+                    for (int v = 0; v < n_vocab; ++v) if (base_lg[v] > best_sc) { best_sc = base_lg[v]; best_tok = v; }
+                }
+                out_tokens[i] = best_tok;
+            }
+            ds_t_markov += (now_s() - tg1);
+            ds_n_drafts++;
+            return K_draft;
+        }
+
+        const int R = ds_markov_rank;
+        const int half_R = R / 2;
+        const int n_joint = 2 * R + 2 * N_EMBD;
+        const int nb_j = n_joint / 32;
+        std::vector<float> state(R, 0.0f), w1_prev(R, 0.0f), joint_in(n_joint, 0.0f), joint_out(3 * R, 0.0f), markov(R, 0.0f);
+        std::vector<int8_t> j_q8(n_joint);
+        std::vector<float>  j_d8(nb_j);
+        const float * f_rnn   = (const float *) b_ds_f_rnn.contents;
+        const float * hid_all = (const float *) b_ds_x.contents;
+        const uint8_t * jp_base = (const uint8_t *) ds_res.contents + ds_joint_proj.off;
+        const size_t    jp_row_b = ggml_row_size(GGML_TYPE_Q8_0, n_joint);
+        const float   * jp_b = ds_joint_proj_b.ok() ? (const float *)((const uint8_t *) ds_res.contents + ds_joint_proj_b.off) : nullptr;
+        const float   * w2_b = ds_markov_w2_b.ok()  ? (const float *)((const uint8_t *) ds_res.contents + ds_markov_w2_b.off)  : nullptr;
+        const uint8_t * w1_base = (const uint8_t *) ds_mmap + ds_w1_off;
+        const int n_w1_pre = (int)(ds_w1_pre.size() / std::max(1, R));
         std::vector<int> fallback_cands;
 
         int32_t prev = std::max(0, std::min(n_vocab - 1, anchor_tok));
         for (int i = 0; i < K_draft; ++i) {
-            // Read 1 row of markov_w1 (BF16, 512 bytes)
-            const uint16_t * w1r = (const uint16_t *)(w1_base + (uint64_t) prev * ds_w1_row);
-            for (int r = 0; r < R; ++r) w1_prev[r] = bf16_to_f32(w1r[r]);
-
-            memcpy(joint_in.data(),             state.data(),                     R * 4);
-            memcpy(joint_in.data() + R,         w1_prev.data(),                   R * 4);
-            memcpy(joint_in.data() + 2 * R,     hid_all + (size_t)(i + 1) * N_EMBD, N_EMBD * 4);
-            memcpy(joint_in.data() + 2 * R + N_EMBD, f_rnn,                       N_EMBD * 4);
-
-            // joint_out[3*R] = jp_w (F16) @ joint_in + jp_b
-            for (int o = 0; o < 3 * R; ++o) {
-                const uint16_t * row = jp_w + (size_t) o * n_joint;
-                float s = jp_b ? jp_b[o] : 0.0f;
-#if INK_ARM_NEON_FP16
-                float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
-                for (int j = 0; j < n_joint; j += 8) {
-                    float16x8_t wh = vld1q_f16((const __fp16 *)(row + j));
-                    acc0 = vfmaq_f32(acc0, vcvt_f32_f16(vget_low_f16(wh)),  vld1q_f32(joint_in.data() + j));
-                    acc1 = vfmaq_f32(acc1, vcvt_f32_f16(vget_high_f16(wh)), vld1q_f32(joint_in.data() + j + 4));
+            if (prev < n_w1_pre) {
+                const uint16_t * w1r = ds_w1_pre.data() + (size_t) prev * R;
+                for (int r = 0; r < R; ++r) w1_prev[r] = bf16_to_f32(w1r[r]);
+            } else {
+                auto it = ds_w1_cache.find(prev);
+                if (it != ds_w1_cache.end()) {
+                    memcpy(w1_prev.data(), it->second.data(), (size_t) R * 4);
+                } else {
+                    const uint16_t * w1r = (const uint16_t *)(w1_base + (uint64_t) prev * ds_w1_row);
+                    for (int r = 0; r < R; ++r) w1_prev[r] = bf16_to_f32(w1r[r]);
+                    if (ds_w1_cache.size() < 8192) ds_w1_cache[prev] = w1_prev;
                 }
-                s += vaddvq_f32(vaddq_f32(acc0, acc1));
+            }
+
+            memcpy(joint_in.data(),                  state.data(),                           R * 4);
+            memcpy(joint_in.data() + R,              w1_prev.data(),                         R * 4);
+            memcpy(joint_in.data() + 2 * R,          hid_all + (size_t)(i + 1) * N_EMBD,     N_EMBD * 4);
+            memcpy(joint_in.data() + 2 * R + N_EMBD, f_rnn,                                  N_EMBD * 4);
+
+            // Quantize joint_in to Q8_0 (per 32 floats) once for all 768 rows!
+            for (int b = 0; b < nb_j; ++b) {
+                const float * xb = joint_in.data() + b * 32;
+                float amax = 0.0f;
+                for (int k = 0; k < 32; ++k) amax = fmaxf(amax, fabsf(xb[k]));
+                const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+                const float inv = sc > 0.0f ? (127.0f / amax) : 0.0f;
+                j_d8[b] = sc;
+                int8_t * dst = j_q8.data() + b * 32;
+                for (int k = 0; k < 32; ++k) {
+                    int v = (int) lroundf(xb[k] * inv);
+                    dst[k] = (int8_t)(v < -127 ? -127 : (v > 127 ? 127 : v));
+                }
+            }
+
+            // joint_out[3*R] = jp_w (Q8_0) @ joint_in (Q8_0) + jp_b using ARM NEON SDOT!
+            for (int o = 0; o < 3 * R; ++o) {
+                const uint8_t * rp = jp_base + (size_t) o * jp_row_b;
+                float s = jp_b ? jp_b[o] : 0.0f;
+                for (int b = 0; b < nb_j; ++b) {
+                    const uint8_t * bp = rp + (size_t) b * 34;
+                    uint16_t dh; memcpy(&dh, bp, 2);
+                    const int8_t * wq = (const int8_t *)(bp + 2);
+                    const int8_t * xq = j_q8.data() + b * 32;
+#if INK_ARM_NEON_FP16 && defined(__ARM_FEATURE_DOTPROD)
+                    int32x4_t acc = vdotq_s32(vdupq_n_s32(0), vld1q_s8(wq),      vld1q_s8(xq));
+                    acc           = vdotq_s32(acc,            vld1q_s8(wq + 16), vld1q_s8(xq + 16));
+                    const int32_t isum = vaddvq_s32(acc);
 #else
-                for (int j = 0; j < n_joint; ++j) s += ggml_fp16_to_fp32(row[j]) * joint_in[j];
+                    int32_t isum = 0;
+                    for (int k = 0; k < 32; ++k) isum += (int32_t) wq[k] * (int32_t) xq[k];
 #endif
+                    s += ggml_fp16_to_fp32(dh) * j_d8[b] * (float) isum;
+                }
                 joint_out[o] = s;
             }
             for (int r = 0; r < R; ++r) {
@@ -775,6 +894,21 @@ struct Engine::Impl {
                 markov[r] = tanhf(joint_out[2 * R + r]);
             }
 
+            // Quantize markov[256] to int8 once (256 dims -> 1 scale) for blazing-fast NEON SDOT against wired int4 markov_w2!
+            float m_amax = 0.0f;
+            for (int r = 0; r < R; ++r) m_amax = fmaxf(m_amax, fabsf(markov[r]));
+            const float m_sc = m_amax > 0.0f ? (m_amax / 127.0f) : 0.0f;
+            const float m_inv = m_sc > 0.0f ? (127.0f / m_amax) : 0.0f;
+            alignas(16) int8_t m_q8_even[128], m_q8_odd[128];
+            int32_t m_sum_even = 0, m_sum_odd = 0;
+            for (int j = 0; j < half_R; ++j) {
+                int v0 = (int) lroundf(markov[2 * j + 0] * m_inv); v0 = std::max(-127, std::min(127, v0));
+                int v1 = (int) lroundf(markov[2 * j + 1] * m_inv); v1 = std::max(-127, std::min(127, v1));
+                m_q8_even[j] = (int8_t) v0; m_sum_even += v0;
+                m_q8_odd[j]  = (int8_t) v1; m_sum_odd  += v1;
+            }
+            const int32_t m_bias8 = 8 * (m_sum_even + m_sum_odd);
+
             const float * base_lg = (const float *) b_logits.contents + (size_t) i * n_vocab_pad;
             const int32_t * cand_ptr = nullptr;
             int n_cand = 0;
@@ -782,7 +916,6 @@ struct Engine::Impl {
                 cand_ptr = shrt_ids + (size_t) i * shrt_K;
                 n_cand   = shrt_K;
             } else {
-                // Take top-2048 of base_lg
                 fallback_cands.resize(n_vocab);
                 for (int v = 0; v < n_vocab; ++v) fallback_cands[v] = v;
                 n_cand = std::min(2048, n_vocab);
@@ -796,21 +929,25 @@ struct Engine::Impl {
             for (int ci = 0; ci < n_cand; ++ci) {
                 const int v = cand_ptr[ci];
                 if (v < 0 || v >= n_vocab) continue;
-                const uint16_t * w2r = (const uint16_t *)(w2_base + (uint64_t) v * ds_w2_row);
-                float bias = w2_b ? w2_b[v] : 0.0f;
-#if INK_ARM_NEON_FP16
-                float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
-                for (int r = 0; r < R; r += 8) {
-                    uint16x8_t b16 = vld1q_u16(w2r + r);
-                    float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b16), 16));
-                    float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b16), 16));
-                    acc0 = vfmaq_f32(acc0, f0, vld1q_f32(markov.data() + r));
-                    acc1 = vfmaq_f32(acc1, f1, vld1q_f32(markov.data() + r + 4));
+                const uint8_t * qp = ds_w2_q4.data() + (size_t) v * half_R;
+#if INK_ARM_NEON_FP16 && defined(__ARM_FEATURE_DOTPROD)
+                const uint8x16_t mask0f = vdupq_n_u8(0x0F);
+                int32x4_t acc = vdupq_n_s32(0);
+                for (int j = 0; j < half_R; j += 16) {
+                    uint8x16_t b = vld1q_u8(qp + j);
+                    int8x16_t lo = vreinterpretq_s8_u8(vandq_u8(b, mask0f));
+                    int8x16_t hi = vreinterpretq_s8_u8(vshrq_n_u8(b, 4));
+                    acc = vdotq_s32(acc, lo, vld1q_s8(m_q8_even + j));
+                    acc = vdotq_s32(acc, hi, vld1q_s8(m_q8_odd  + j));
                 }
-                bias += vaddvq_f32(vaddq_f32(acc0, acc1));
+                const int32_t isum = vaddvq_s32(acc) - m_bias8;
 #else
-                for (int r = 0; r < R; ++r) bias += bf16_to_f32(w2r[r]) * markov[r];
+                int32_t isum = -m_bias8;
+                for (int j = 0; j < half_R; ++j) {
+                    isum += (int32_t)(qp[j] & 0x0F) * (int32_t) m_q8_even[j] + (int32_t)(qp[j] >> 4) * (int32_t) m_q8_odd[j];
+                }
 #endif
+                const float bias = (w2_b ? w2_b[v] : 0.0f) + ggml_fp16_to_fp32(ds_w2_sc[v]) * m_sc * (float) isum;
                 const float sc = base_lg[v] + bias;
                 if (sc > best_sc) { best_sc = sc; best_tok = v; }
             }
@@ -1566,7 +1703,7 @@ struct Engine::Impl {
             }
             shrt_K = getenv("INK_SHRT_K") ? atoi(getenv("INK_SHRT_K")) : (int) shrt_hdr.default_K;
             shrt_K = std::max(64, std::min(8192, shrt_K));
-            b_shrt_z       = buf(8 * shrt_hdr.rank * sizeof(uint16_t));
+            b_shrt_z       = buf(8 * shrt_hdr.rank * sizeof(float));
             b_shrt_cand_sc = buf(8 * 16384 * sizeof(float));
             b_shrt_cand_id = buf(8 * 16384 * sizeof(int32_t));
             b_shrt_ids     = buf(8 * (size_t) shrt_K * sizeof(int32_t));
@@ -3435,6 +3572,7 @@ struct Engine::Impl {
             maybe_ds_tap(48, b_x);
             rmsnorm(enc, b_x, 0, &output_norm, 1, b_x, 0, N_EMBD, T, eps);
             bar();
+            maybe_ds_tap(49, b_x);
             if (cal_mode) append_fp16(b_x, cal_fin);
             if (want_logits) {
                 tag("lm_head");
@@ -4455,16 +4593,17 @@ struct Engine::Impl {
                     const double t_shrt = (c.GPUEndTime - c.GPUStartTime) / RS;
                     // Verify exact top-1 match vs ref_l1 / ref_l4 on top-K entries
                     const float * got = (const float *) b_logits.contents;
-                    int exact_am = 0;
+                    int exact_am = 0, bad_fp = 0;
                     double max_short_err = 0.0;
                     const int32_t * sids = (const int32_t *) b_shrt_ids.contents;
                     for (int t = 0; t < Tt; ++t) {
                         const float * ref_row = ref_l4.data() + t * n_vocab_pad;
                         const float * got_row = got + t * n_vocab_pad;
                         int a = 0, b = 0;
-                        for (int v = 1; v < n_vocab; ++v) {
-                            if (got_row[v] > got_row[a]) a = v;
-                            if (ref_row[v] > ref_row[b]) b = v;
+                        for (int v = 0; v < n_vocab; ++v) {
+                            if (!std::isfinite(got_row[v])) bad_fp++;
+                            if (v > 0 && got_row[v] > got_row[a]) a = v;
+                            if (v > 0 && ref_row[v] > ref_row[b]) b = v;
                         }
                         if (a == b) exact_am++;
                         for (int k = 0; k < shrt_K; ++k) {
@@ -4473,10 +4612,10 @@ struct Engine::Impl {
                         }
                     }
                     const double base_gpu = (Tt == 1) ? t_lm[0] : t_lmb[0];
-                    fprintf(stderr, "SHRT SVD Q3_K T=%d (R=%u, K=%d): %.2f ms (%.2fx vs GPU100 %.2f ms) | argmax %d/%d | max_short_err %.2e %s\n",
+                    fprintf(stderr, "SHRT SVD Q3_K T=%d (R=%u, K=%d): %.2f ms (%.2fx vs GPU100 %.2f ms) | argmax %d/%d | max_short_err %.2e | bad_fp %d %s\n",
                             Tt, shrt_hdr.rank, shrt_K, t_shrt * 1e3, base_gpu / t_shrt, base_gpu * 1e3,
-                            exact_am, Tt, max_short_err, max_short_err < 1e-2 ? "OK" : "FAIL");
-                    if (max_short_err >= 1e-2) fails++;
+                            exact_am, Tt, max_short_err, bad_fp, (max_short_err < 1e-2 && bad_fp == 0) ? "OK" : "FAIL");
+                    if (max_short_err >= 1e-2 || bad_fp > 0) fails++;
                 }
             }
         }

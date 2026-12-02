@@ -3939,14 +3939,14 @@ kernel void ink_moe_reduce_batch(
 }
 
 // ------------------------------------------------------------------ 2-Stage Activation-Weighted SVD LM-Head Shortlist (SHRT)
-// Stage 0: z[T, R] = x[T, D] @ V_R^T   (V_R is [R, D] half, x is [T, D] float -> z is [T, R] half)
+// Stage 0: z[T, R] = x[T, D] @ V_R^T   (V_R is [R, D] half, x is [T, D] float -> z is [T, R] float to prevent FP16 overflow!)
 struct ink_lm_svd_proj_args { int32_t D; int32_t R; int32_t T; };
 
 kernel void ink_lm_svd_proj(
         constant ink_lm_svd_proj_args & a [[buffer(0)]],
         device const half *  V_R [[buffer(1)]],
         device const float * x   [[buffer(2)]],
-        device half *        z   [[buffer(3)]],
+        device float *       z   [[buffer(3)]],
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
@@ -3962,10 +3962,11 @@ kernel void ink_lm_svd_proj(
         sum += dot(float4(vr[j]), xv[j]);
     }
     sum = simd_sum(sum);
-    if (tiisg == 0) z[t * a.R + r] = half(sum);
+    if (tiisg == 0) z[t * a.R + r] = sum;
 }
 
-// Stage 1 (T == 1): Strided 512B-coalesced U_R (int8 [V_pad, R]) @ z (half [R]) + softcap write + per-thread top-2 candidates.
+// Stage 1 (T == 1): Strided 512B-coalesced U_R (int8 [V_pad, R]) @ z (float [R]) + softcap write + per-thread top-2 candidates.
+// Uses float4 accumulation to guarantee zero FP16 overflow on high-norm activations / WSVD projections.
 // Grid: (256, 1, 1), TG: (32, 4, 1) -> 1024 simdgroups x 8 rows/iter -> stride 8192 rows -> 16384 distinct candidates.
 struct ink_lm_svd_s1_args { int32_t R; int32_t V; int32_t V_pad; int32_t T; float softcap; };
 
@@ -3973,7 +3974,7 @@ kernel void ink_lm_svd_stage1_q8_t1(
         constant ink_lm_svd_s1_args & a [[buffer(0)]],
         device const char *  U_R     [[buffer(1)]],
         device const half *  U_sc    [[buffer(2)]],
-        device const half *  z       [[buffer(3)]],
+        device const float * z       [[buffer(3)]],
         device float *       logits  [[buffer(4)]],
         device float *       cand_sc [[buffer(5)]],
         device int32_t *     cand_id [[buffer(6)]],
@@ -3986,14 +3987,14 @@ kernel void ink_lm_svd_stage1_q8_t1(
     const int n_chunks  = a.R >> 4;                // R / 16 (e.g. 4 for R=64, 6 for R=96, 8 for R=128)
     const int stride    = 1024 * 8;                // 8192 rows per iteration
 
-    half4 zc0_0 = half4(0), zc0_1 = half4(0), zc0_2 = half4(0), zc0_3 = half4(0);
-    half4 zc1_0 = half4(0), zc1_1 = half4(0), zc1_2 = half4(0), zc1_3 = half4(0);
+    float4 zc0_0 = float4(0), zc0_1 = float4(0), zc0_2 = float4(0), zc0_3 = float4(0);
+    float4 zc1_0 = float4(0), zc1_1 = float4(0), zc1_2 = float4(0), zc1_3 = float4(0);
     if (lane < n_chunks) {
-        device const half4 * zp = (device const half4 *)(z + lane * 16);
+        device const float4 * zp = (device const float4 *)(z + lane * 16);
         zc0_0 = zp[0]; zc0_1 = zp[1]; zc0_2 = zp[2]; zc0_3 = zp[3];
     }
     if (lane + 4 < n_chunks) {
-        device const half4 * zp = (device const half4 *)(z + (lane + 4) * 16);
+        device const float4 * zp = (device const float4 *)(z + (lane + 4) * 16);
         zc1_0 = zp[0]; zc1_1 = zp[1]; zc1_2 = zp[2]; zc1_3 = zp[3];
     }
 
@@ -4002,24 +4003,24 @@ kernel void ink_lm_svd_stage1_q8_t1(
 
     for (int row = sg_slot * 8 + row_in_sg; row < a.V; row += stride) {
         device const uint4 * rp = (device const uint4 *)(U_R + (uint64_t) row * (uint64_t) a.R);
-        half acc = half(0);
+        float acc = 0.0f;
         if (lane < n_chunks) {
             const uint4 w = rp[lane];
-            acc += (dot(half4(as_type<char4>(w.x)), zc0_0) + dot(half4(as_type<char4>(w.y)), zc0_1))
-                 + (dot(half4(as_type<char4>(w.z)), zc0_2) + dot(half4(as_type<char4>(w.w)), zc0_3));
+            acc += (dot(float4(as_type<char4>(w.x)), zc0_0) + dot(float4(as_type<char4>(w.y)), zc0_1))
+                 + (dot(float4(as_type<char4>(w.z)), zc0_2) + dot(float4(as_type<char4>(w.w)), zc0_3));
         }
         if (lane + 4 < n_chunks) {
             const uint4 w = rp[lane + 4];
-            acc += (dot(half4(as_type<char4>(w.x)), zc1_0) + dot(half4(as_type<char4>(w.y)), zc1_1))
-                 + (dot(half4(as_type<char4>(w.z)), zc1_2) + dot(half4(as_type<char4>(w.w)), zc1_3));
+            acc += (dot(float4(as_type<char4>(w.x)), zc1_0) + dot(float4(as_type<char4>(w.y)), zc1_1))
+                 + (dot(float4(as_type<char4>(w.z)), zc1_2) + dot(float4(as_type<char4>(w.w)), zc1_3));
         }
         for (int c = lane + 8; c < n_chunks; c += 4) {
             const uint4 w = rp[c];
-            device const half4 * zp = (device const half4 *)(z + c * 16);
-            acc += (dot(half4(as_type<char4>(w.x)), zp[0]) + dot(half4(as_type<char4>(w.y)), zp[1]))
-                 + (dot(half4(as_type<char4>(w.z)), zp[2]) + dot(half4(as_type<char4>(w.w)), zp[3]));
+            device const float4 * zp = (device const float4 *)(z + c * 16);
+            acc += (dot(float4(as_type<char4>(w.x)), zp[0]) + dot(float4(as_type<char4>(w.y)), zp[1]))
+                 + (dot(float4(as_type<char4>(w.z)), zp[2]) + dot(float4(as_type<char4>(w.w)), zp[3]));
         }
-        float s = float(acc);
+        float s = acc;
         s += simd_shuffle_xor(s, 1);
         s += simd_shuffle_xor(s, 2);
         if (lane == 0) {
@@ -4045,7 +4046,7 @@ kernel void ink_lm_svd_stage1_q8_batch(
         constant ink_lm_svd_s1_args & a [[buffer(0)]],
         device const char *  U_R     [[buffer(1)]],
         device const half *  U_sc    [[buffer(2)]],
-        device const half *  z       [[buffer(3)]],
+        device const float * z       [[buffer(3)]],
         device float *       logits  [[buffer(4)]],
         device float *       cand_sc [[buffer(5)]],
         device int32_t *     cand_id [[buffer(6)]],
@@ -4057,12 +4058,13 @@ kernel void ink_lm_svd_stage1_q8_batch(
     const int nt = min(4, a.T - t0);
     if (nt <= 0) return;
 
-    threadgroup half sh_z[4][128];
+    threadgroup float4 sh_z4[4][32];
+    threadgroup float * sh_z = (threadgroup float *) sh_z4;
     const int R_clamped = min(a.R, 128);
     for (int i = (int) tid; i < nt * R_clamped; i += 128) {
         const int lt = i / R_clamped;
         const int r  = i % R_clamped;
-        sh_z[lt][r] = z[(t0 + lt) * a.R + r];
+        sh_z[lt * 128 + r] = z[(t0 + lt) * a.R + r];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4082,21 +4084,22 @@ kernel void ink_lm_svd_stage1_q8_batch(
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int c = lane; c < n_chunks; c += 4) {
             const uint4 w = rp[c];
-            const half4 w0 = half4(as_type<char4>(w.x));
-            const half4 w1 = half4(as_type<char4>(w.y));
-            const half4 w2 = half4(as_type<char4>(w.z));
-            const half4 w3 = half4(as_type<char4>(w.w));
+            const float4 w0 = float4(as_type<char4>(w.x));
+            const float4 w1 = float4(as_type<char4>(w.y));
+            const float4 w2 = float4(as_type<char4>(w.z));
+            const float4 w3 = float4(as_type<char4>(w.w));
             for (int lt = 0; lt < nt; ++lt) {
                 const int off = c * 16;
-                half4 z0, z1, z2, z3;
+                float4 z0, z1, z2, z3;
                 if (off + 16 <= 128) {
-                    threadgroup const half4 * zp = (threadgroup const half4 *)(sh_z[lt] + off);
-                    z0 = zp[0]; z1 = zp[1]; z2 = zp[2]; z3 = zp[3];
+                    const int c4 = c * 4;
+                    z0 = sh_z4[lt][c4 + 0]; z1 = sh_z4[lt][c4 + 1];
+                    z2 = sh_z4[lt][c4 + 2]; z3 = sh_z4[lt][c4 + 3];
                 } else {
-                    device const half4 * zp = (device const half4 *)(z + (t0 + lt) * a.R + off);
+                    device const float4 * zp = (device const float4 *)(z + (t0 + lt) * a.R + off);
                     z0 = zp[0]; z1 = zp[1]; z2 = zp[2]; z3 = zp[3];
                 }
-                acc[lt] += float((dot(w0, z0) + dot(w1, z1)) + (dot(w2, z2) + dot(w3, z3)));
+                acc[lt] += (dot(w0, z0) + dot(w1, z1)) + (dot(w2, z2) + dot(w3, z3));
             }
         }
         const float sc = float(U_sc[row]);
