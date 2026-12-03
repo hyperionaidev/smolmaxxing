@@ -1222,13 +1222,25 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         };
 
         auto feed_chat_session = [&](const common_chat_input & chunk, bool is_partial) -> bool {
-            auto prev = chat_msg;
-            auto next = is_partial ? chat_session.feed(chunk) : chat_session.finish(chunk);
-            if (!next.empty()) {
-                next.set_tool_call_ids(generated_tc_ids, gen_tc_id);
-                chat_msg = next;
-                auto diffs = common_chat_msg_diff::compute_diffs(prev, chat_msg);
-                return emit_chat_diffs(diffs, is_partial);
+            try {
+                auto prev = chat_msg;
+                auto next = is_partial ? chat_session.feed(chunk) : chat_session.finish(chunk);
+                if (!next.empty()) {
+                    next.set_tool_call_ids(generated_tc_ids, gen_tc_id);
+                    // Guard against PEG backtracking mid-stream (which would make compute_diffs throw)
+                    if (next.tool_calls.size() < prev.tool_calls.size() ||
+                        next.content.size() < prev.content.size() ||
+                        next.reasoning_content.size() < prev.reasoning_content.size()) {
+                        return true;
+                    }
+                    auto diffs = common_chat_msg_diff::compute_diffs(prev, next);
+                    chat_msg = next;
+                    return emit_chat_diffs(diffs, is_partial);
+                }
+            } catch (const std::exception & e) {
+                fprintf(stderr, "[ink-server] chat_session diff warning (non-fatal): %s\n", e.what());
+            } catch (...) {
+                fprintf(stderr, "[ink-server] chat_session unknown warning (non-fatal)\n");
             }
             return true;
         };
@@ -1850,7 +1862,13 @@ static void handle_client(int client_fd, ServerState * st) {
     }
 
     if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/chat/completions")) {
-        handle_chat_completions(client_fd, *st, req);
+        try {
+            handle_chat_completions(client_fd, *st, req);
+        } catch (const std::exception & e) {
+            fprintf(stderr, "[ink-server] unhandled request exception (isolated): %s\n", e.what());
+        } catch (...) {
+            fprintf(stderr, "[ink-server] unhandled unknown request exception (isolated)\n");
+        }
         close(client_fd);
         return;
     }
