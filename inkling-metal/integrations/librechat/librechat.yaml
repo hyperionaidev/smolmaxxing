@@ -14,17 +14,7 @@ interface:
     create: true
 
 memory:
-  disabled: false
-  personalize: true
-  tokenLimit: 2000
-  messageWindowSize: 5
-  agent:
-    enabled: true
-    provider: 'Inkling'
-    model: 'inkling-2-mini-nothink'
-    model_parameters:
-      temperature: 0.2
-      max_tokens: 1024
+  disabled: true
 
 fileConfig:
   serverFileSizeLimit: 50
@@ -129,7 +119,6 @@ modelSpecs:
       description: 'Clean rendered KaTeX LaTeX, adjustable Thinking Effort slider (default low), 8K max output, Artifacts & Python sandbox ready.'
       softDefault: true
       group: 'Inkling'
-      artifacts: true
       mcpServers:
         - 'sandbox'
       conversation_starters:
@@ -152,7 +141,6 @@ modelSpecs:
       label: 'Inkling-2-Mini (Web Research + Python)'
       description: 'Live zero-key DuckDuckGo web search, webpage reader, and Python sandbox with citations.'
       group: 'Inkling'
-      artifacts: true
       mcpServers:
         - 'browse'
         - 'sandbox'
@@ -174,7 +162,6 @@ modelSpecs:
       label: 'Inkling-2-Mini (Deep Math & Proofs)'
       description: 'High reasoning effort for rigorous derivations, proofs, and optional symbolic sympy verification in LaTeX.'
       group: 'Inkling'
-      artifacts: true
       mcpServers:
         - 'sandbox'
       conversation_starters:
@@ -216,7 +203,6 @@ modelSpecs:
       label: 'Inkling-2-Mini (Fast / No-Think)'
       description: 'Zero thinking tokens — instant direct answers with LaTeX formatting and 8K max output.'
       group: 'Inkling'
-      artifacts: true
       conversation_starters:
         - 'Give me a crisp cheat sheet of common Laplace transforms in LaTeX'
         - 'Write a clean Python one-liner to flatten nested lists'

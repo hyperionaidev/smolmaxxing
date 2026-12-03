@@ -1141,7 +1141,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             const bool should_preserve = !st.cached_tokens.empty() &&
                                          st.cached_tokens.size() == (size_t) st.eng.pos() &&
                                          st.cached_tokens.size() >= 64 &&
-                                         ((is_nothink_model && req.oai_tools.empty()) || is_short_side);
+                                         (is_nothink_model || is_short_side);
             if (should_preserve) {
                 st.eng.save_kv_state(kv_guard.snap);
                 kv_guard.saved_tokens = st.cached_tokens;
@@ -1160,7 +1160,8 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 st.eng.reset();
                 st.cached_tokens.clear();
                 // Check if this prompt has a substantial system+tool prefix before <|message_user|> to checkpoint
-                const size_t u_pos = prompt_text.find("<|message_user|>");
+                // (never let background -nothink utility calls overwrite the main chat's sys_kv!)
+                const size_t u_pos = !is_nothink_model ? prompt_text.find("<|message_user|>") : std::string::npos;
                 if (u_pos != std::string::npos && u_pos > 0) {
                     const std::vector<int32_t> cand_sys = st.tokenize_prompt(prompt_text.substr(0, u_pos));
                     if (cand_sys.size() >= 64 && cand_sys.size() <= 1024 && cand_sys.size() < prompt_tokens.size() &&
