@@ -754,7 +754,7 @@ struct ServerConfig {
     std::string shader_dir    = INK_SHADER_DIR;
     std::string chat_template;
     int         max_ctx       = 16384;
-    int         ubatch        = 256;
+    int         ubatch        = 512;
     size_t      cache_mib     = 2048;
     int         io_threads    = 12;
     bool        verbose       = true;
@@ -1095,26 +1095,84 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
     // Serialize engine access under one mutex + fresh ObjC autorelease pool per request
     std::lock_guard<std::mutex> lock(st.infer_mu);
     @autoreleasepool {
-        // 1. Prefix KV-cache reuse check:
-        //    Valid iff cached_tokens is a strict exact prefix of prompt_tokens (eng.pos() == cached_tokens.size()).
+        auto socket_closed = [](int fd) -> bool {
+            char b = 0;
+            ssize_t r = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+            return (r == 0);
+        };
+        if (socket_closed(client_fd)) {
+            fprintf(stderr, "[ink-server] POST %s model=%s aborted before prefill (client disconnected)\n",
+                    http_req.path.c_str(), resp_model.c_str());
+            return;
+        }
+
+        // 1. Prefix KV-cache reuse check + transient KV preservation for background/utility calls
+        //    (e.g. LibreChat titleConvo & memory.agent calls on *-nothink won't wipe the active chat's KV cache!)
         size_t reused = 0;
-        if (!st.cached_tokens.empty() &&
-            st.cached_tokens.size() == (size_t) st.eng.pos() &&
-            st.cached_tokens.size() < prompt_tokens.size() &&
-            std::equal(st.cached_tokens.begin(), st.cached_tokens.end(), prompt_tokens.begin())) {
+        const bool exact_prefix = !st.cached_tokens.empty() &&
+                                  st.cached_tokens.size() == (size_t) st.eng.pos() &&
+                                  st.cached_tokens.size() < prompt_tokens.size() &&
+                                  std::equal(st.cached_tokens.begin(), st.cached_tokens.end(), prompt_tokens.begin());
+
+        struct KVPreserveGuard {
+            ServerState & st;
+            bool active = false;
+            ink::KVState snap;
+            std::vector<int32_t> saved_tokens;
+            ~KVPreserveGuard() {
+                if (active) {
+                    st.eng.restore_kv_state(snap);
+                    st.cached_tokens = std::move(saved_tokens);
+                }
+            }
+        } kv_guard{st};
+
+        if (exact_prefix) {
             reused = st.cached_tokens.size();
         } else {
+            const bool is_nothink_model = (resp_model.size() >= 8 && resp_model.compare(resp_model.size() - 8, 8, "-nothink") == 0);
+            const bool is_short_side = (prompt_tokens.size() < 256 && prompt_tokens.size() * 2 < st.cached_tokens.size());
+            const bool should_preserve = !st.cached_tokens.empty() &&
+                                         st.cached_tokens.size() == (size_t) st.eng.pos() &&
+                                         st.cached_tokens.size() >= 64 &&
+                                         ((is_nothink_model && req.oai_tools.empty()) || is_short_side);
+            if (should_preserve) {
+                st.eng.save_kv_state(kv_guard.snap);
+                kv_guard.saved_tokens = st.cached_tokens;
+                kv_guard.active = true;
+            }
             st.eng.reset();
             st.cached_tokens.clear();
         }
 
+        // Chunked prefill with client-disconnect check between ubatches
         const size_t n_prefill = prompt_tokens.size() - reused;
         const double t_pf0 = wall_now();
-        const float * lg = st.eng.eval(prompt_tokens.data() + reused, (int) n_prefill, true);
+        const float * lg = nullptr;
+        size_t pf_done = 0;
+        const size_t pf_step = (size_t) std::max(64, st.cfg.ubatch);
+        while (pf_done < n_prefill) {
+            if (pf_done > 0 && socket_closed(client_fd)) {
+                fprintf(stderr, "[ink-server] POST %s model=%s aborted mid-prefill (%zu/%zu tok)\n",
+                        http_req.path.c_str(), resp_model.c_str(), pf_done, n_prefill);
+                if (!kv_guard.active) {
+                    st.eng.reset();
+                    st.cached_tokens.clear();
+                }
+                return;
+            }
+            const size_t chunk = std::min(pf_step, n_prefill - pf_done);
+            const bool is_last = (pf_done + chunk == n_prefill);
+            lg = st.eng.eval(prompt_tokens.data() + reused + pf_done, (int) chunk, is_last);
+            if (is_last && !lg) break;
+            pf_done += chunk;
+        }
         const double t_pf = wall_now() - t_pf0;
         if (!lg) {
-            st.eng.reset();
-            st.cached_tokens.clear();
+            if (!kv_guard.active) {
+                st.eng.reset();
+                st.cached_tokens.clear();
+            }
             send_error_json(client_fd, 500, "Internal Server Error", "engine eval returned null logits", "server_error");
             return;
         }
@@ -1779,7 +1837,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
         fprintf(stderr,
             "[ink-server] POST %s model=%s effort=%s max_tok=%d rp=%.2f stream=%d tools=%zu prompt=%zu (cached=%zu, prefill=%zu in %.2fs = %.1f tok/s) "
-            "gen=%d in %.2fs = %.2f tok/s think=%zu text=%zu tc=%zu finish=%s%s%s\n",
+            "gen=%d in %.2fs = %.2f tok/s think=%zu text=%zu tc=%zu finish=%s%s%s%s\n",
             http_req.path.c_str(), resp_model.c_str(), req.reasoning_effort.c_str(), req.max_tokens, req.sample.repeat_penalty,
             req.stream ? 1 : 0, req.oai_tools.size(),
             prompt_tokens.size(), reused, n_prefill, t_pf, n_prefill / std::max(1e-6, t_pf),
@@ -1789,6 +1847,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             use_chat_session ? chat_msg.tool_calls.size() : (size_t) 0,
             finish_reason.c_str(),
             forced_text_reason ? (std::string(" [recovered:") + forced_text_reason + "]").c_str() : "",
+            kv_guard.active ? (std::string(" [kv_preserved:") + std::to_string(kv_guard.saved_tokens.size()) + "]").c_str() : "",
             client_alive ? "" : " (disconnected)");
     }
 }

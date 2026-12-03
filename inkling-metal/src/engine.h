@@ -33,12 +33,24 @@ struct Stats {
     uint64_t pf_issued = 0, pf_inflight = 0, deferred = 0;      // prefetch: experts read speculatively; needed while still in flight
 };
 
+struct KVState {
+    int n_past = 0;
+    int ds_pos = 0;
+    std::vector<int> prev_top0;
+    std::vector<uint8_t> hist_bytes;
+    std::vector<size_t> slot_bytes;
+    std::vector<uint8_t> kv_blob;
+    std::vector<uint8_t> ds_kv_blob;
+};
+
 class Engine {
 public:
     Engine();
     ~Engine();
     bool init(const Options & opt, std::string & err);
     void reset();                              // clear KV / conv state, position 0
+    void save_kv_state(KVState & out) const;   // transient CPU snapshot of KV + conv state
+    void restore_kv_state(const KVState & in); // bit-exact restore of KV + conv state
     // run n tokens from the current position (batched in ubatches); returns the last token's logits when want_logits
     const float * eval(const int32_t * tokens, int n, bool want_logits);
     const float * step(int32_t token, bool want_logits) { return eval(&token, 1, want_logits); }

@@ -2530,6 +2530,76 @@ struct Engine::Impl {
         memset(last_lm_wait_s, 0, sizeof(last_lm_wait_s));
     }
 
+    void save_kv_state(KVState & out) const {
+        out.n_past = n_past;
+        out.ds_pos = ds_pos;
+        out.prev_top0.assign(prev_top0, prev_top0 + N_PHYS);
+        out.hist_bytes.resize(hist.length);
+        memcpy(out.hist_bytes.data(), hist.contents, hist.length);
+        out.slot_bytes.resize(N_SLOT);
+        size_t total = 0;
+        for (int il = 0; il < N_SLOT; ++il) {
+            const int phys = il < N_PHYS ? il : CORE_START + (il - N_PHYS) % (CORE_END - CORE_START);
+            const int used = L[phys].swa ? std::min(n_past, ring) : n_past;
+            const size_t b = (size_t) std::max(0, used) * KV_W * 2;
+            out.slot_bytes[il] = b;
+            total += b * 2;
+        }
+        out.kv_blob.resize(total);
+        size_t off = 0;
+        for (int il = 0; il < N_SLOT; ++il) {
+            const size_t b = out.slot_bytes[il];
+            if (b > 0) {
+                memcpy(out.kv_blob.data() + off, kc[il].contents, b); off += b;
+                memcpy(out.kv_blob.data() + off, vc[il].contents, b); off += b;
+            }
+        }
+        out.ds_kv_blob.clear();
+        if (ds_active && ds_pos > 0 && !ds_kc.empty()) {
+            const size_t b = (size_t) ds_pos * KV_W * 2;
+            out.ds_kv_blob.resize(b * 2 * ds_kc.size());
+            size_t doff = 0;
+            for (size_t i = 0; i < ds_kc.size(); ++i) {
+                memcpy(out.ds_kv_blob.data() + doff, ds_kc[i].contents, b); doff += b;
+                memcpy(out.ds_kv_blob.data() + doff, ds_vc[i].contents, b); doff += b;
+            }
+        }
+    }
+
+    void restore_kv_state(const KVState & in) {
+        n_past = in.n_past;
+        ds_pos = in.ds_pos;
+        ds_last_T = 0;
+        ds_pend_n = 0;
+        ds_pend_pos0 = 0;
+        ds_pend_stride = 0;
+        if (in.hist_bytes.size() == hist.length) {
+            memcpy(hist.contents, in.hist_bytes.data(), hist.length);
+        }
+        if ((int) in.prev_top0.size() == N_PHYS) {
+            memcpy(prev_top0, in.prev_top0.data(), sizeof(int) * N_PHYS);
+        }
+        size_t off = 0;
+        for (int il = 0; il < N_SLOT && il < (int) in.slot_bytes.size(); ++il) {
+            const size_t b = in.slot_bytes[il];
+            if (b > 0 && off + 2 * b <= in.kv_blob.size()) {
+                memcpy(kc[il].contents, in.kv_blob.data() + off, b); off += b;
+                memcpy(vc[il].contents, in.kv_blob.data() + off, b); off += b;
+            }
+        }
+        if (ds_active && ds_pos > 0 && !ds_kc.empty()) {
+            const size_t b = (size_t) ds_pos * KV_W * 2;
+            if (in.ds_kv_blob.size() == b * 2 * ds_kc.size()) {
+                size_t doff = 0;
+                for (size_t i = 0; i < ds_kc.size(); ++i) {
+                    memcpy(ds_kc[i].contents, in.ds_kv_blob.data() + doff, b); doff += b;
+                    memcpy(ds_vc[i].contents, in.ds_kv_blob.data() + doff, b); doff += b;
+                }
+            }
+        }
+        memset(last_lm_wait_s, 0, sizeof(last_lm_wait_s));
+    }
+
     // ---------------------------------------------------------- expert cache
     // Eviction algorithm: 0 = LRU (default), 1 = Aged-LFU + core boost, 2 = S3-FIFO + core boost
     int      cache_alg = getenv("INK_CACHE_ALG") ? atoi(getenv("INK_CACHE_ALG")) : 0;
@@ -7226,6 +7296,8 @@ Engine::Engine() : p(new Impl) {}
 Engine::~Engine() {}
 bool Engine::init(const Options & o, std::string & err) { return p->init(o, err); }
 void Engine::reset() { p->reset(); }
+void Engine::save_kv_state(KVState & out) const { p->save_kv_state(out); }
+void Engine::restore_kv_state(const KVState & in) { p->restore_kv_state(in); }
 const float * Engine::eval(const int32_t * t, int n, bool want_logits) { return p->eval(t, n, want_logits); }
 const float * Engine::eval_verify(const int32_t * t, int T) { return p->eval_verify(t, T); }
 void Engine::rollback(int n_keep) { p->rollback(n_keep); }
