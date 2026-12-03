@@ -256,6 +256,9 @@ struct Engine::Impl {
     bool core_pin_cache  =  getenv("INK_CORE_PIN")     && atoi(getenv("INK_CORE_PIN"))     != 0;
     bool early_commit    =  getenv("INK_EARLY_COMMIT") && atoi(getenv("INK_EARLY_COMMIT")) != 0;
     bool warmed_cache    = false;
+    bool has_warm_rank   = false;
+    int  warm_rank[N_PHYS][N_EXPERT] = {};
+    bool cap_prefetch    =  getenv("INK_CAP_PREFETCH") && atoi(getenv("INK_CAP_PREFETCH")) != 0;
     std::vector<id<MTLCommandBuffer>> early_cbs;
     ~Impl() {
         res = nil; moe_bank = nil; lm_buf = nil;
@@ -2332,8 +2335,15 @@ struct Engine::Impl {
         // Normalize per-layer expert energy so each layer is comparable; weight Core layers by 3.0x (3 loop visits!)
         double layer_tot[N_PHYS] = {};
         for (int ip = 0; ip < N_PHYS; ++ip) {
-            for (int e = 0; e < N_EXPERT; ++e) layer_tot[ip] += cal.exp_energy[(size_t) ip * N_EXPERT + e] + 1e-12;
+            for (int e = 0; e < N_EXPERT; ++e) {
+                layer_tot[ip] += cal.exp_energy[(size_t) ip * N_EXPERT + e] + 1e-12;
+                warm_rank[ip][e] = e;
+            }
+            std::sort(warm_rank[ip], warm_rank[ip] + N_EXPERT, [&](int a, int b) {
+                return cal.exp_energy[(size_t) ip * N_EXPERT + a] > cal.exp_energy[(size_t) ip * N_EXPERT + b];
+            });
         }
+        has_warm_rank = true;
 
         struct Cand { int ip; int ex; bool is_core; double score; };
         std::vector<IOPool::Job> jobs;
@@ -2763,7 +2773,7 @@ struct Engine::Impl {
     std::atomic<int> prefill_pf_cnt{0};
 
     // prefill: async contiguous prefetch of missing experts for physical layer ip while GPU runs previous layer + current attention
-    void prefetch_contig_async(int ip) {
+    void prefetch_contig_async(int ip, int cap_limit = N_EXPERT) {
         if (ip < 0 || ip >= N_PHYS) return;
         if (prefill_pf_cnt.load() > 0) {
             const double tw = now_s();
@@ -2772,17 +2782,28 @@ struct Engine::Impl {
         }
         ExpertSrc & e = L[ip].ex;
         Group & gr = groups[e.group];
-        // Safe if different group from currently executing GPU layer, OR group has >= 2*N_EXPERT slots (cur_pins <= 128, >= 128 free!)
-        if (cur_group == e.group && gr.n_slots < 2 * N_EXPERT) return;
+        // Safe if different group from currently executing GPU layer, OR group has enough room beyond cur_pins
+        const int need_free = std::min(cap_limit, N_EXPERT);
+        if (cur_group == e.group && gr.n_slots < (int) cur_pins.size() + need_free) return;
 
         std::vector<char> pinned(gr.n_slots, 0);
         if (cur_group == e.group) for (int s2 : cur_pins) pinned[s2] = 1;
         std::vector<int> miss;
-        miss.reserve(N_EXPERT);
-        for (int ex = 0; ex < N_EXPERT; ++ex) {
-            auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + ex);
-            if (it != gr.slot_of.end()) pinned[it->second] = 1;
-            else miss.push_back(ex);
+        miss.reserve(need_free);
+        if (cap_limit < N_EXPERT && has_warm_rank) {
+            for (int k = 0; k < need_free; ++k) {
+                const int ex = warm_rank[ip][k];
+                auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + ex);
+                if (it != gr.slot_of.end()) pinned[it->second] = 1;
+                else miss.push_back(ex);
+            }
+            std::sort(miss.begin(), miss.end());
+        } else {
+            for (int ex = 0; ex < N_EXPERT; ++ex) {
+                auto it = gr.slot_of.find((int64_t) ip * N_EXPERT + ex);
+                if (it != gr.slot_of.end()) pinned[it->second] = 1;
+                else miss.push_back(ex);
+            }
         }
         if (miss.empty()) return;
 
@@ -4984,9 +5005,12 @@ struct Engine::Impl {
                 if (do_pipe && c0 + n < uniq.size()) commit_async();
             }
             if (do_pipe || uniq.size() <= (size_t) gr.n_slots) { cur_pins = std::move(layer_pins); cur_group = e.group; }
-            if (T >= 64 && seq_prefill && !prof && !dump && !calib && prefill_cap >= N_EXPERT) {
+            if (T >= 64 && seq_prefill && !prof && !dump && !calib) {
                 const int np = next_phys(il);
-                if (np >= 0) prefetch_contig_async(np);
+                if (np >= 0) {
+                    if (prefill_cap >= N_EXPERT) prefetch_contig_async(np, N_EXPERT);
+                    else if (cap_prefetch && has_warm_rank) prefetch_contig_async(np, prefill_cap);
+                }
             }
             if (calib) {
                 end_wait();

@@ -770,6 +770,8 @@ struct ServerState {
 
     std::mutex infer_mu;
     std::vector<int32_t> cached_tokens; // exact tokens currently resident in eng's KV/conv cache
+    ink::KVState         sys_kv;        // bit-exact KV+conv checkpoint of system+tools prefix for instant new-chat TTFT
+    std::vector<int32_t> sys_tokens;
     int64_t created_ts = 0;
 
     std::string format_chat_prompt_fallback(const std::vector<ChatMessage> & messages) const {
@@ -1127,6 +1129,10 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             }
         } kv_guard{st};
 
+        bool sys_kv_hit = false;
+        size_t sys_kv_saved = 0;
+        size_t sys_save_split = 0; // if > 0, save sys_kv right after prefilling [0..sys_save_split)
+
         if (exact_prefix) {
             reused = st.cached_tokens.size();
         } else {
@@ -1140,12 +1146,32 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 st.eng.save_kv_state(kv_guard.snap);
                 kv_guard.saved_tokens = st.cached_tokens;
                 kv_guard.active = true;
+                st.eng.reset();
+                st.cached_tokens.clear();
+            } else if (!st.sys_tokens.empty() &&
+                       st.sys_tokens.size() < prompt_tokens.size() &&
+                       std::equal(st.sys_tokens.begin(), st.sys_tokens.end(), prompt_tokens.begin())) {
+                // New chat / regenerate sharing the same system + tool-schema prefix: restore bit-exact KV+conv in ~2ms!
+                st.eng.restore_kv_state(st.sys_kv);
+                st.cached_tokens = st.sys_tokens;
+                reused = st.sys_tokens.size();
+                sys_kv_hit = true;
+            } else {
+                st.eng.reset();
+                st.cached_tokens.clear();
+                // Check if this prompt has a substantial system+tool prefix before <|message_user|> to checkpoint
+                const size_t u_pos = prompt_text.find("<|message_user|>");
+                if (u_pos != std::string::npos && u_pos > 0) {
+                    const std::vector<int32_t> cand_sys = st.tokenize_prompt(prompt_text.substr(0, u_pos));
+                    if (cand_sys.size() >= 64 && cand_sys.size() <= 1024 && cand_sys.size() < prompt_tokens.size() &&
+                        std::equal(cand_sys.begin(), cand_sys.end(), prompt_tokens.begin())) {
+                        sys_save_split = cand_sys.size();
+                    }
+                }
             }
-            st.eng.reset();
-            st.cached_tokens.clear();
         }
 
-        // Chunked prefill with client-disconnect check between ubatches
+        // Chunked prefill with client-disconnect check between ubatches (and optional sys_kv checkpoint split)
         const size_t n_prefill = prompt_tokens.size() - reused;
         const double t_pf0 = wall_now();
         const float * lg = nullptr;
@@ -1161,11 +1187,22 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 }
                 return;
             }
-            const size_t chunk = std::min(pf_step, n_prefill - pf_done);
+            size_t chunk = std::min(pf_step, n_prefill - pf_done);
+            bool save_here = false;
+            if (sys_save_split > 0 && reused == 0 && pf_done < sys_save_split && pf_done + chunk >= sys_save_split) {
+                chunk = sys_save_split - pf_done;
+                save_here = true;
+            }
             const bool is_last = (pf_done + chunk == n_prefill);
             lg = st.eng.eval(prompt_tokens.data() + reused + pf_done, (int) chunk, is_last);
             if (is_last && !lg) break;
             pf_done += chunk;
+            if (save_here) {
+                st.eng.save_kv_state(st.sys_kv);
+                st.sys_tokens.assign(prompt_tokens.begin(), prompt_tokens.begin() + (ptrdiff_t) sys_save_split);
+                sys_kv_saved = sys_save_split;
+                sys_save_split = 0;
+            }
         }
         const double t_pf = wall_now() - t_pf0;
         if (!lg) {
@@ -1837,7 +1874,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
         fprintf(stderr,
             "[ink-server] POST %s model=%s effort=%s max_tok=%d rp=%.2f stream=%d tools=%zu prompt=%zu (cached=%zu, prefill=%zu in %.2fs = %.1f tok/s) "
-            "gen=%d in %.2fs = %.2f tok/s think=%zu text=%zu tc=%zu finish=%s%s%s%s\n",
+            "gen=%d in %.2fs = %.2f tok/s think=%zu text=%zu tc=%zu finish=%s%s%s%s%s\n",
             http_req.path.c_str(), resp_model.c_str(), req.reasoning_effort.c_str(), req.max_tokens, req.sample.repeat_penalty,
             req.stream ? 1 : 0, req.oai_tools.size(),
             prompt_tokens.size(), reused, n_prefill, t_pf, n_prefill / std::max(1e-6, t_pf),
@@ -1848,6 +1885,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             finish_reason.c_str(),
             forced_text_reason ? (std::string(" [recovered:") + forced_text_reason + "]").c_str() : "",
             kv_guard.active ? (std::string(" [kv_preserved:") + std::to_string(kv_guard.saved_tokens.size()) + "]").c_str() : "",
+            sys_kv_hit ? " [sys_kv_hit]" : (sys_kv_saved ? (std::string(" [sys_kv_saved:") + std::to_string(sys_kv_saved) + "]").c_str() : ""),
             client_alive ? "" : " (disconnected)");
     }
 }
