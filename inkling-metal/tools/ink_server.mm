@@ -1396,17 +1396,17 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         std::string raw_gen_full;
         bool forced_text_mode = prefilled_nothink;
         const char * forced_text_reason = nullptr;
-        int effort_think_cap = 1536;
+        int effort_think_cap = 4608;
         if (req.reasoning_effort.find("minimal") != std::string::npos || req.reasoning_effort == "0.10" || req.reasoning_effort == "0.1") {
-            effort_think_cap = 512;
+            effort_think_cap = 1536;
         } else if (req.reasoning_effort.find("low") != std::string::npos || req.reasoning_effort == "0.20" || req.reasoning_effort == "0.2") {
-            effort_think_cap = 768;
+            effort_think_cap = 3072;
         } else if (req.reasoning_effort.find("high") != std::string::npos || req.reasoning_effort.find("max") != std::string::npos ||
                    req.reasoning_effort == "0.9" || req.reasoning_effort == "0.90" || req.reasoning_effort == "0.99") {
-            effort_think_cap = 3072;
+            effort_think_cap = 6144;
         }
-        const int reserve_cap = (max_new >= 512) ? (max_new - std::min(1536, max_new / 2)) : (max_new * 2 / 3);
-        const int think_cap = std::max(64, std::min(effort_think_cap, reserve_cap));
+        const int reserve_cap = (max_new >= 1024) ? (max_new - std::min(1536, max_new / 4)) : (max_new * 3 / 4);
+        const int think_cap = std::max(128, std::min(effort_think_cap, reserve_cap));
 
         auto detect_repeat_loop = [](const std::vector<int32_t> & toks, int min_reps_multi) -> bool {
             const size_t n = toks.size();
@@ -1547,10 +1547,12 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
         bool chat_session_finished = false;
 
-        // Force-close thinking and transition straight into <|content_text|> if the model loops,
-        // hits the thinking budget reserve, or stops right after thinking with zero output/tool_calls.
+        // Force-close thinking if the model loops, hits the thinking budget reserve, or stops right after
+        // thinking with zero output/tool_calls. When tools are present, keep chat_session active and transition
+        // to <|end_message|><|message_model|> (blocking <|content_thinking|>) so the model can still emit tool_calls!
+        bool think_budget_recovered = false;
         auto force_transition_to_text = [&](bool include_cur, const char * reason) -> bool {
-            if (!use_chat_session || forced_text_mode || !client_alive) return false;
+            if (!use_chat_session || forced_text_mode || think_budget_recovered || !client_alive) return false;
             if (!chat_msg.content.empty() || !chat_msg.tool_calls.empty()) return false;
             if (completion_tokens >= max_new - 8) return false;
 
@@ -1558,9 +1560,10 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             const bool already_ended =
                 raw_gen_tail.size() >= end_tag.size() &&
                 raw_gen_tail.compare(raw_gen_tail.size() - end_tag.size(), end_tag.size(), end_tag) == 0;
-            const std::string bridge_str = already_ended
-                ? "<|message_model|><|content_text|>"
-                : "<|end_message|><|message_model|><|content_text|>";
+            const bool allow_tools = !req.oai_tools.empty() && std::string(reason) != "eog_after_think";
+            const std::string bridge_str = allow_tools
+                ? (already_ended ? "<|message_model|>" : "<|end_message|><|message_model|>")
+                : (already_ended ? "<|message_model|><|content_text|>" : "<|end_message|><|message_model|><|content_text|>");
             const std::vector<int32_t> bridge_toks = st.tokenize_prompt(bridge_str);
             if (bridge_toks.empty()) return false;
 
@@ -1574,16 +1577,47 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             st.cached_tokens.insert(st.cached_tokens.end(), inject.begin(), inject.end());
             for (int32_t bt : bridge_toks) push_hist(bt);
 
-            // Finalize any pending thinking delta before switching to direct text mode
+            think_budget_recovered = true;
+            forced_text_reason = reason;
+            gen_toks.clear();
+            pending_utf8.clear();
+            finish_reason = "length";
+
+            if (allow_tools) {
+                // Feed the bridge tokens into the live chat_session so tool_calls & content parse natively
+                for (int32_t bt : bridge_toks) {
+                    std::string psp = st.token_to_piece(bt, true);
+                    if (!psp.empty()) {
+                        if (raw_gen_full.size() < 65536) raw_gen_full += psp;
+                        raw_gen_tail += psp;
+                        common_chat_input ci;
+                        ci.append(psp, (llama_token) bt);
+                        if (!feed_chat_session(ci, true)) return false;
+                    }
+                }
+                // Mask <|content_thinking|> (200008) and EOG on the next token so it emits a tool call or <|content_text|>
+                std::vector<float> masked_lg(lg2, lg2 + nv);
+                const std::vector<int32_t> th_toks = st.tokenize_prompt("<|content_thinking|>");
+                for (int32_t tt : th_toks) if (tt >= 0 && tt < nv) masked_lg[tt] = -1e30f;
+                for (int32_t t = 0; t < nv; ++t) {
+                    if (llama_vocab_is_eog(st.vocab, (llama_token) t)) masked_lg[t] = -1e30f;
+                }
+                TargetDist dist_ans = build_target_dist(masked_lg.data(), nv, req.sample, hist);
+                int32_t first_ans = sample_from_dist(dist_ans, rng);
+                keep_going = accept_generated_token(first_ans);
+                if (keep_going) {
+                    cur = first_ans;
+                    push_hist(cur);
+                }
+                return true;
+            }
+
+            // No tools registered (or EOG-after-think): finalize thinking and switch to direct text mode
             if (!chat_session_finished) {
                 feed_chat_session(common_chat_input{}, false);
                 chat_session_finished = true;
             }
             forced_text_mode = true;
-            forced_text_reason = reason;
-            gen_toks.clear();
-            pending_utf8.clear();
-            finish_reason = "length";
 
             TargetDist dist_ans = build_target_dist(lg2, std::min(nv, 199999), req.sample, hist);
             int32_t first_ans = sample_from_dist(dist_ans, rng);
