@@ -35,7 +35,7 @@ add_custom_target(ink_shaders ALL DEPENDS ${INK_SHADER_DIR}/ggml_mv.metal ${INK_
 add_library(inkling STATIC src/engine.mm)
 target_include_directories(inkling PUBLIC src PRIVATE ${LLAMA_INC})
 target_link_directories(inkling PUBLIC ${LLAMA_LIB})
-target_link_libraries(inkling PUBLIC ggml-base "-framework Metal" "-framework Foundation")
+target_link_libraries(inkling PUBLIC ggml-base "-framework Metal" "-framework Foundation" "-framework Accelerate")
 target_compile_options(inkling PRIVATE -fobjc-arc -Wall -Wno-unused-function)
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
   target_compile_options(inkling PRIVATE -mcpu=apple-m1)

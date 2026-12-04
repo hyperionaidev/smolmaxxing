@@ -4,6 +4,8 @@
 // from SSD at most once per visit and applied to all its tokens with one matrix-matrix product.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#define ACCELERATE_NEW_LAPACK
+#import <Accelerate/Accelerate.h>
 
 #include "engine.h"
 #include "calib_data.h"
@@ -136,6 +138,10 @@ public:
         if (c->load() <= 0) return;
         std::unique_lock<std::mutex> l(m);
         cv_done.wait(l, [&] { return c->load() <= 0; });
+    }
+    void notify_done() {
+        { std::lock_guard<std::mutex> l(m); }
+        cv_done.notify_all();
     }
     bool run_all(std::vector<Job> & jobs) {
         if (jobs.empty()) return true;
@@ -281,7 +287,13 @@ struct Engine::Impl {
     int log_floor = 8192, rel_extent = 1024, n_vocab_pad = 0, n_vocab = 0, ring = N_SWA;
     std::vector<Group> groups;
 
-    std::vector<id<MTLBuffer>> kc, vc;
+    std::vector<id<MTLBuffer>> kc, vc, ks, vs;
+    bool kv_q8 = !getenv("INK_KV_Q8") || atoi(getenv("INK_KV_Q8")) != 0;
+    bool use_mtlio = !getenv("INK_MTLIO") || atoi(getenv("INK_MTLIO")) != 0;
+    id<MTLIOCommandQueue> mtl_io_q = nil;
+    id<MTLIOFileHandle>   mtl_io_f = nil;
+    int amx_pf_experts = getenv("INK_AMX_PF_EXPERTS") ? std::max(0, atoi(getenv("INK_AMX_PF_EXPERTS"))) : 3;
+    std::vector<float> amx_w_gu, amx_w_dn, amx_x, amx_gu, amx_h;
     id<MTLBuffer> hist = nil;
     int n_past = 0;
 
@@ -2214,6 +2226,28 @@ struct Engine::Impl {
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) { err = "no Metal device"; return false; }
         queue = [dev newCommandQueue];
+        if (use_mtlio) {
+            if (@available(macOS 13.0, *)) {
+                NSError * ioe = nil;
+                MTLIOCommandQueueDescriptor * iod = [MTLIOCommandQueueDescriptor new];
+                iod.type = MTLIOCommandQueueTypeConcurrent;
+                iod.priority = MTLIOPriorityHigh;
+                mtl_io_q = [dev newIOCommandQueueWithDescriptor:iod error:&ioe];
+                if (mtl_io_q) {
+                    NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:opt.model.c_str()]];
+                    mtl_io_f = [dev newIOFileHandleWithURL:url error:&ioe];
+                }
+                if (!mtl_io_q || !mtl_io_f) {
+                    fprintf(stderr, "ink: MTLIOCommandQueue init failed (%s), falling back to pread\n",
+                            ioe ? ioe.localizedDescription.UTF8String : "unknown");
+                    mtl_io_q = nil; mtl_io_f = nil; use_mtlio = false;
+                } else if (opt.verbose) {
+                    fprintf(stderr, "ink: MTLIOCommandQueue active (concurrent, high priority)\n");
+                }
+            } else {
+                use_mtlio = false;
+            }
+        }
         {
             NSError * e = nil;
             auto rd = [&](const std::string & p) {
@@ -2237,12 +2271,27 @@ struct Engine::Impl {
         }
         if (!load(err)) return false;
         if (!is_pack && !init_cache(err)) return false;
+        size_t kv_bytes_tot = 0;
         for (int il = 0; il < N_SLOT; ++il) {
             const int phys = il < N_PHYS ? il : CORE_START + (il - N_PHYS) % (CORE_END - CORE_START);
             const int cells = L[phys].swa ? ring : opt.n_ctx;
-            kc.push_back(buf_vm((size_t) cells * KV_W * 2, false));
-            vc.push_back(buf_vm((size_t) cells * KV_W * 2, false));
+            if (kv_q8) {
+                const size_t qb = (size_t) cells * KV_W;
+                const size_t sb = (size_t) cells * (KV_W / 32) * 2;
+                kc.push_back(buf_vm(qb, false));
+                vc.push_back(buf_vm(qb, false));
+                ks.push_back(buf_vm(sb, false));
+                vs.push_back(buf_vm(sb, false));
+                kv_bytes_tot += 2 * (qb + sb);
+            } else {
+                const size_t fb = (size_t) cells * KV_W * 2;
+                kc.push_back(buf_vm(fb, false));
+                vc.push_back(buf_vm(fb, false));
+                kv_bytes_tot += 2 * fb;
+            }
         }
+        if (opt.verbose) fprintf(stderr, "ink: KV cache %s %.1f MiB (n_ctx=%d, ring=%d)\n",
+                                 kv_q8 ? "Q8_0" : "FP16", kv_bytes_tot / 1048576.0, opt.n_ctx, ring);
         hist = buf((size_t) N_SLOT * N_CH * 3 * 4);
         const size_t T = UB;
         auto f = [&](size_t n) { return buf(n * 4); };
@@ -2551,9 +2600,16 @@ struct Engine::Impl {
         for (int il = 0; il < N_SLOT; ++il) {
             const int phys = il < N_PHYS ? il : CORE_START + (il - N_PHYS) % (CORE_END - CORE_START);
             const int used = L[phys].swa ? std::min(n_past, ring) : n_past;
-            const size_t b = (size_t) std::max(0, used) * KV_W * 2;
-            out.slot_bytes[il] = b;
-            total += b * 2;
+            if (kv_q8) {
+                const size_t qb = (size_t) std::max(0, used) * KV_W;
+                const size_t sb = (size_t) std::max(0, used) * (KV_W / 32) * 2;
+                out.slot_bytes[il] = qb;
+                total += 2 * (qb + sb);
+            } else {
+                const size_t b = (size_t) std::max(0, used) * KV_W * 2;
+                out.slot_bytes[il] = b;
+                total += b * 2;
+            }
         }
         out.kv_blob.resize(total);
         size_t off = 0;
@@ -2562,6 +2618,11 @@ struct Engine::Impl {
             if (b > 0) {
                 memcpy(out.kv_blob.data() + off, kc[il].contents, b); off += b;
                 memcpy(out.kv_blob.data() + off, vc[il].contents, b); off += b;
+                if (kv_q8) {
+                    const size_t sb = (b / 32) * 2;
+                    memcpy(out.kv_blob.data() + off, ks[il].contents, sb); off += sb;
+                    memcpy(out.kv_blob.data() + off, vs[il].contents, sb); off += sb;
+                }
             }
         }
         out.ds_kv_blob.clear();
@@ -2592,9 +2653,14 @@ struct Engine::Impl {
         size_t off = 0;
         for (int il = 0; il < N_SLOT && il < (int) in.slot_bytes.size(); ++il) {
             const size_t b = in.slot_bytes[il];
-            if (b > 0 && off + 2 * b <= in.kv_blob.size()) {
+            const size_t sb = kv_q8 ? (b / 32) * 2 : 0;
+            if (b > 0 && off + 2 * (b + sb) <= in.kv_blob.size()) {
                 memcpy(kc[il].contents, in.kv_blob.data() + off, b); off += b;
                 memcpy(vc[il].contents, in.kv_blob.data() + off, b); off += b;
+                if (kv_q8) {
+                    memcpy(ks[il].contents, in.kv_blob.data() + off, sb); off += sb;
+                    memcpy(vs[il].contents, in.kv_blob.data() + off, sb); off += sb;
+                }
             }
         }
         if (ds_active && ds_pos > 0 && !ds_kc.empty()) {
@@ -2916,9 +2982,16 @@ struct Engine::Impl {
             } else { slots[i] = -1; miss.push_back(i); }
         }
         std::vector<IOPool::Job> jobs;
+        struct MtlIOJob { uint64_t off; size_t len; id<MTLBuffer> buf; size_t dst_off; };
+        std::vector<MtlIOJob> mjobs;
         const size_t piece = getenv("INK_PIECE_KB") ? (size_t) atoi(getenv("INK_PIECE_KB")) << 10 : 1u << 20;
-        auto add = [&](uint64_t off, size_t len, uint8_t * dst) {
-            for (size_t d = 0; d < len; d += piece) jobs.push_back({fd, off + d, std::min(piece, len - d), dst + d});
+        auto add = [&](uint64_t off, size_t len, id<MTLBuffer> buf, size_t dst_off) {
+            if (use_mtlio && mtl_io_q && mtl_io_f) {
+                mjobs.push_back({off, len, buf, dst_off});
+            } else {
+                uint8_t * dst = (uint8_t *) buf.contents + dst_off;
+                for (size_t d = 0; d < len; d += piece) jobs.push_back({fd, off + d, std::min(piece, len - d), dst + d});
+            }
         };
         // Loop-aware prefill placement: match prefetch_contig_async's keep + scratch_sz split
         const bool loop_pin = (core_pin_cache && gr.warm_core_fill > 0 && gr.warm_core_fill < gr.n_slots) || gr.n_slots >= 2 * N_EXPERT;
@@ -2931,8 +3004,8 @@ struct Engine::Impl {
         int prev_i = -1, prev_s = -1, run_i = -1, run_s = -1, run_n = 0;
         auto flush = [&]() {
             if (run_n == 0) return;
-            add(e.gu_off + (uint64_t) ex[run_i] * e.gu_bytes, run_n * e.gu_bytes, (uint8_t *) gr.gu_bank.contents + (size_t) run_s * gr.gu_bytes);
-            add(e.dn_off + (uint64_t) ex[run_i] * e.dn_bytes, run_n * e.dn_bytes, (uint8_t *) gr.dn_bank.contents + (size_t) run_s * gr.dn_bytes);
+            add(e.gu_off + (uint64_t) ex[run_i] * e.gu_bytes, run_n * e.gu_bytes, gr.gu_bank, (size_t) run_s * gr.gu_bytes);
+            add(e.dn_off + (uint64_t) ex[run_i] * e.dn_bytes, run_n * e.dn_bytes, gr.dn_bank, (size_t) run_s * gr.dn_bytes);
             run_n = 0;
         };
         for (int i : miss) {
@@ -2986,9 +3059,25 @@ struct Engine::Impl {
         flush();
         gr.next_run = loop_pin ? (s % scratch_sz) : (s % gr.n_slots);
         for (int i : miss) cache_insert(gr, slots[i], il, true);
-        std::sort(jobs.begin(), jobs.end(), [](const IOPool::Job & a, const IOPool::Job & b) { return a.off < b.off; });
         const double t0 = now_s();
-        if (!io.run_all(jobs)) { fprintf(stderr, "ink: expert read failed\n"); abort(); }
+        if (use_mtlio && mtl_io_q && mtl_io_f) {
+            if (!mjobs.empty()) {
+                std::sort(mjobs.begin(), mjobs.end(), [](const MtlIOJob & a, const MtlIOJob & b) { return a.off < b.off; });
+                if (@available(macOS 13.0, *)) {
+                    id<MTLIOCommandBuffer> iocb = [mtl_io_q commandBuffer];
+                    for (const auto & mj : mjobs) {
+                        [iocb loadBuffer:mj.buf offset:mj.dst_off size:mj.len
+                            sourceHandle:mtl_io_f sourceHandleOffset:mj.off];
+                    }
+                    [iocb commit];
+                    [iocb waitUntilCompleted];
+                    if (iocb.status != MTLIOStatusComplete) { fprintf(stderr, "ink: MTLIO expert read failed\n"); abort(); }
+                }
+            }
+        } else {
+            std::sort(jobs.begin(), jobs.end(), [](const IOPool::Job & a, const IOPool::Job & b) { return a.off < b.off; });
+            if (!io.run_all(jobs)) { fprintf(stderr, "ink: expert read failed\n"); abort(); }
+        }
         for (int i = 0; i < n; ++i) io.wait(&gr.pending[slots[i]]);
         st.t_read += now_s() - t0;
         cur_pins.assign(slots, slots + n); cur_group = e.group;
@@ -3526,7 +3615,8 @@ struct Engine::Impl {
         }
         bar();
         const int rg = swa ? ring : 0;
-        if (T <= 8 && !dump && fused_dense) {
+        const bool fuse_pf_kv = getenv("INK_FUSED_PF_KV") && atoi(getenv("INK_FUSED_PF_KV")) != 0;
+        if ((T <= 8 || fuse_pf_kv) && !dump && fused_dense) {
             tag("conv_kv");
             const float eff_alpha = swa ? 0.0f : log_alpha;
             {
@@ -3553,7 +3643,7 @@ struct Engine::Impl {
             {
                 struct { int32_t C, off, n_heads; float norm; int32_t T, ch_total, slot, n_slot, has_trace, cell0, ring, is_v; float eps_or_clip; } a =
                     {KV_W, OFF_K, swa ? 0 : N_HEAD_KV, kv_norm, T, N_CH, il, N_SLOT, has_tr, cell0, rg, 0, qk_clip};
-                [enc setComputePipelineState:pipe_lit("ink_conv_kv_fused")];
+                [enc setComputePipelineState:pipe_lit(kv_q8 ? "ink_conv_kv_fused_q8" : "ink_conv_kv_fused")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_kpre offset:0 atIndex:1];
                 [enc setBuffer:res offset:l.k_conv.off atIndex:2];
@@ -3561,12 +3651,13 @@ struct Engine::Impl {
                 [enc setBuffer:hist offset:0 atIndex:4];
                 [enc setBuffer:(has_tr ? b_hist_trace : hist) offset:0 atIndex:5];
                 [enc setBuffer:kc[il] offset:0 atIndex:6];
+                if (kv_q8) [enc setBuffer:ks[il] offset:0 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, 1, 1) threadsPerThreadgroup:MTLSizeMake(HEAD_DIM, 1, 1)];
             }
             {
                 struct { int32_t C, off, n_heads; float norm; int32_t T, ch_total, slot, n_slot, has_trace, cell0, ring, is_v; float eps_or_clip; } a =
                     {KV_W, OFF_V, swa ? 0 : N_HEAD_KV, kv_norm, T, N_CH, il, N_SLOT, has_tr, cell0, rg, 1, eps};
-                [enc setComputePipelineState:pipe_lit("ink_conv_kv_fused")];
+                [enc setComputePipelineState:pipe_lit(kv_q8 ? "ink_conv_kv_fused_q8" : "ink_conv_kv_fused")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_vpre offset:0 atIndex:1];
                 [enc setBuffer:res offset:l.v_conv.off atIndex:2];
@@ -3574,6 +3665,7 @@ struct Engine::Impl {
                 [enc setBuffer:hist offset:0 atIndex:4];
                 [enc setBuffer:(has_tr ? b_hist_trace : hist) offset:0 atIndex:5];
                 [enc setBuffer:vc[il] offset:0 atIndex:6];
+                if (kv_q8) [enc setBuffer:vs[il] offset:0 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, 1, 1) threadsPerThreadgroup:MTLSizeMake(HEAD_DIM, 1, 1)];
             }
             bar();
@@ -3596,11 +3688,20 @@ struct Engine::Impl {
             tag("kv_store");
             {
                 struct { int32_t width, cell0, ring, T; } a = {KV_W, swa ? pos0 % ring : pos0, rg, T};
-                [enc setComputePipelineState:pipe_lit("ink_kv_store")];
-                [enc setBytes:&a length:sizeof(a) atIndex:0];
-                [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
-                [enc setBuffer:kc[il] offset:0 atIndex:3]; [enc setBuffer:vc[il] offset:0 atIndex:4];
-                [enc dispatchThreads:MTLSizeMake(KV_W, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (kv_q8) {
+                    [enc setComputePipelineState:pipe_lit("ink_kv_store_q8")];
+                    [enc setBytes:&a length:sizeof(a) atIndex:0];
+                    [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
+                    [enc setBuffer:kc[il] offset:0 atIndex:3]; [enc setBuffer:vc[il] offset:0 atIndex:4];
+                    [enc setBuffer:ks[il] offset:0 atIndex:5]; [enc setBuffer:vs[il] offset:0 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(KV_W / 32, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:pipe_lit("ink_kv_store")];
+                    [enc setBytes:&a length:sizeof(a) atIndex:0];
+                    [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
+                    [enc setBuffer:kc[il] offset:0 atIndex:3]; [enc setBuffer:vc[il] offset:0 atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(KV_W, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             }
             bar();
         }
@@ -3614,28 +3715,30 @@ struct Engine::Impl {
             const bool use_fa2 = (T >= 32) && (!getenv("INK_FA2") || atoi(getenv("INK_FA2")) != 0);
             if (use_fa2) {
                 const int32_t T32 = T;
-                [enc setComputePipelineState:pipe_lit("ink_attn_fa2")];
+                [enc setComputePipelineState:pipe_lit(kv_q8 ? "ink_attn_fa2_q8" : "ink_attn_fa2")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_q offset:0 atIndex:1];
                 [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
                 [enc setBuffer:b_r offset:0 atIndex:4]; [enc setBuffer:res offset:l.rel_bias.off atIndex:5];
                 [enc setBuffer:b_sink offset:0 atIndex:6]; [enc setBuffer:b_att offset:0 atIndex:7];
                 [enc setBytes:&T32 length:sizeof(T32) atIndex:8];
+                if (kv_q8) { [enc setBuffer:ks[il] offset:0 atIndex:9]; [enc setBuffer:vs[il] offset:0 atIndex:10]; }
                 [enc dispatchThreadgroups:MTLSizeMake(N_HEAD, (T + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             } else if (T >= 16) {
                 const int32_t T32 = T;
-                [enc setComputePipelineState:pipe_lit("ink_attn_prefill")];
+                [enc setComputePipelineState:pipe_lit(kv_q8 ? "ink_attn_prefill_q8" : "ink_attn_prefill")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_q offset:0 atIndex:1];
                 [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
                 [enc setBuffer:b_r offset:0 atIndex:4]; [enc setBuffer:res offset:l.rel_bias.off atIndex:5];
                 [enc setBuffer:b_sink offset:0 atIndex:6]; [enc setBuffer:b_att offset:0 atIndex:7];
                 [enc setBytes:&T32 length:sizeof(T32) atIndex:8];
+                if (kv_q8) { [enc setBuffer:ks[il] offset:0 atIndex:9]; [enc setBuffer:vs[il] offset:0 atIndex:10]; }
                 [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, (T + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             } else {
                 const int32_t apply_g = fused_dense ? 1 : 0;
                 gate_fused = (apply_g != 0);
-                [enc setComputePipelineState:pipe_lit("ink_attn")];
+                [enc setComputePipelineState:pipe_lit(kv_q8 ? "ink_attn_q8" : "ink_attn")];
                 [enc setBytes:&a length:sizeof(a) atIndex:0];
                 [enc setBuffer:b_q offset:0 atIndex:1];
                 [enc setBuffer:kc[il] offset:0 atIndex:2]; [enc setBuffer:vc[il] offset:0 atIndex:3];
@@ -3643,6 +3746,7 @@ struct Engine::Impl {
                 [enc setBuffer:b_sink offset:0 atIndex:6]; [enc setBuffer:b_att offset:0 atIndex:7];
                 [enc setBuffer:b_gate offset:0 atIndex:8];
                 [enc setBytes:&apply_g length:sizeof(apply_g) atIndex:9];
+                if (kv_q8) { [enc setBuffer:ks[il] offset:0 atIndex:10]; [enc setBuffer:vs[il] offset:0 atIndex:11]; }
                 [enc dispatchThreadgroups:MTLSizeMake(N_HEAD_KV, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
             }
         }
@@ -4944,6 +5048,25 @@ struct Engine::Impl {
                 else             fetch(ip, uniq.data() + c0, n, slots.data());
                 if (do_pipe || uniq.size() <= (size_t) gr.n_slots) layer_pins.insert(layer_pins.end(), slots.begin(), slots.end());
                 if (c0 > 0) begin();
+
+                // Optional Apple AMX (Accelerate cblas_sgemm) parallel prefill offload:
+                // run top-ne experts on 4 P-cores + AMX concurrently while GPU computes the rest!
+                std::vector<int> amx_list;
+                std::vector<char> is_amx(n, 0);
+                if (amx_pf_experts > 0 && T >= 64 && !do_pipe && !calib && !dump && !prof &&
+                    !use_grp_gu && !use_grp_dn && c0 == 0 && (size_t) n == uniq.size()) {
+                    std::vector<int> ord(n);
+                    std::iota(ord.begin(), ord.end(), 0);
+                    std::sort(ord.begin(), ord.end(), [&](int a, int b) { return by[uniq[a]].size() > by[uniq[b]].size(); });
+                    const int max_amx = std::min(amx_pf_experts, n / 2);
+                    for (int k = 0; k < max_amx; ++k) {
+                        if ((int) by[uniq[ord[k]]].size() >= 16) {
+                            is_amx[ord[k]] = 1;
+                            amx_list.push_back(ord[k]);
+                        }
+                    }
+                }
+
                 const int tile_base = tile_cursor;
                 int n_chunk_tiles = 0;
                 if (use_grp_gu || use_grp_dn) {
@@ -4973,6 +5096,7 @@ struct Engine::Impl {
                     bar();
                 } else {
                     for (int i = 0; i < n; ++i) {
+                        if (is_amx[i]) continue;
                         const int x = uniq[c0 + i], r0 = start[x], ne = (int) by[x].size();
                         const size_t base = (size_t) slots[i] * gr.gu_bytes;
                         mm(enc, gr.gu_type, N_EMBD, 2 * N_FF, gr.gu_bank, base, b_xg, (size_t) r0 * N_EMBD * 4, ne, b_gu, (size_t) r0 * 2 * N_FF * 4);
@@ -4996,13 +5120,75 @@ struct Engine::Impl {
                     bar();
                 } else {
                     for (int i = 0; i < n; ++i) {
+                        if (is_amx[i]) continue;
                         const int x = uniq[c0 + i], r0 = start[x], ne = (int) by[x].size();
                         const size_t base = (size_t) slots[i] * gr.dn_bytes;
                         mm(enc, gr.dn_type, N_FF, N_EMBD, gr.dn_bank, base, b_h, (size_t) r0 * N_FF * 4, ne, b_y, (size_t) r0 * N_EMBD * 4);
                     }
                     bar();
                 }
-                if (do_pipe && c0 + n < uniq.size()) commit_async();
+                if (!amx_list.empty()) {
+                    // Kick GPU asynchronously and run AMX experts in parallel on 4 P-cores + AMX!
+                    commit_async();
+                    if (amx_w_gu.size() < (size_t) 2 * N_FF * N_EMBD) amx_w_gu.resize((size_t) 2 * N_FF * N_EMBD);
+                    if (amx_w_dn.size() < (size_t) N_EMBD * N_FF)     amx_w_dn.resize((size_t) N_EMBD * N_FF);
+                    const auto gu_to_f = ggml_get_type_traits(gr.gu_type)->to_float;
+                    const auto dn_to_f = ggml_get_type_traits(gr.dn_type)->to_float;
+                    const size_t gu_row_b = ggml_row_size(gr.gu_type, N_EMBD);
+                    const size_t dn_row_b = ggml_row_size(gr.dn_type, N_FF);
+                    const float * bx_f = (const float *) b_x.contents;
+                    const int32_t * src_p = (const int32_t *) b_src.contents;
+                    float * by_f = (float *) b_y.contents;
+                    const float beta = situ_beta, lambda = situ_lambda;
+                    dispatch_queue_t pq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                    for (int idx : amx_list) {
+                        const int x = uniq[idx], r0 = start[x], ne = (int) by[x].size();
+                        if ((int) amx_x.size()  < ne * N_EMBD)    amx_x.resize((size_t) ne * N_EMBD);
+                        if ((int) amx_gu.size() < ne * 2 * N_FF)  amx_gu.resize((size_t) ne * 2 * N_FF);
+                        if ((int) amx_h.size()  < ne * N_FF)      amx_h.resize((size_t) ne * N_FF);
+                        for (int j = 0; j < ne; ++j) {
+                            memcpy(amx_x.data() + (size_t) j * N_EMBD, bx_f + (size_t) src_p[r0 + j] * N_EMBD, (size_t) N_EMBD * 4);
+                        }
+                        const uint8_t * gu_src = (const uint8_t *) gr.gu_bank.contents + (size_t) slots[idx] * gr.gu_bytes;
+                        float * wgu = amx_w_gu.data();
+                        dispatch_apply(4, pq, ^(size_t c) {
+                            const int r_lo = (int) c * (2 * N_FF / 4);
+                            const int r_hi = (c == 3) ? (2 * N_FF) : (r_lo + (2 * N_FF / 4));
+                            for (int rr = r_lo; rr < r_hi; ++rr)
+                                gu_to_f(gu_src + (size_t) rr * gu_row_b, wgu + (size_t) rr * N_EMBD, N_EMBD);
+                        });
+                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                    ne, 2 * N_FF, N_EMBD, e.gu_scale[x],
+                                    amx_x.data(), N_EMBD, wgu, N_EMBD, 0.0f, amx_gu.data(), 2 * N_FF);
+                        const float * agu = amx_gu.data();
+                        float * ah = amx_h.data();
+                        dispatch_apply(4, pq, ^(size_t c) {
+                            const int j0 = (int) ((size_t) ne * c / 4);
+                            const int j1 = (int) ((size_t) ne * (c + 1) / 4);
+                            for (int j = j0; j < j1; ++j) {
+                                const float * gr_p = agu + (size_t) j * 2 * N_FF;
+                                float * hr_p = ah + (size_t) j * N_FF;
+                                for (int k = 0; k < N_FF; ++k) {
+                                    const float g = gr_p[k], u = gr_p[N_FF + k];
+                                    hr_p[k] = beta * tanhf(g / beta) * (1.0f / (1.0f + expf(-g))) * lambda * tanhf(u / lambda);
+                                }
+                            }
+                        });
+                        const uint8_t * dn_src = (const uint8_t *) gr.dn_bank.contents + (size_t) slots[idx] * gr.dn_bytes;
+                        float * wdn = amx_w_dn.data();
+                        dispatch_apply(4, pq, ^(size_t c) {
+                            const int r_lo = (int) c * (N_EMBD / 4);
+                            const int r_hi = (c == 3) ? N_EMBD : (r_lo + (N_EMBD / 4));
+                            for (int rr = r_lo; rr < r_hi; ++rr)
+                                dn_to_f(dn_src + (size_t) rr * dn_row_b, wdn + (size_t) rr * N_FF, N_FF);
+                        });
+                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                    ne, N_EMBD, N_FF, 1.0f,
+                                    ah, N_FF, wdn, N_FF, 0.0f, by_f + (size_t) r0 * N_EMBD, N_EMBD);
+                    }
+                    end_wait();
+                    begin();
+                } else if (do_pipe && c0 + n < uniq.size()) commit_async();
             }
             if (do_pipe || uniq.size() <= (size_t) gr.n_slots) { cur_pins = std::move(layer_pins); cur_group = e.group; }
             if (T >= 64 && seq_prefill && !prof && !dump && !calib) {

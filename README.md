@@ -79,9 +79,9 @@ Biggest: the same 35B MoE, from the phone GGUF (no log yet)<br><br>
 </td>
 <td valign="top" width="33%">
 <b>💻 MacBook Pro (M1, 2020)</b><br>
-<sub>Apple M1, 8-core CPU (4P+4E) + 8-core GPU (68.25 GB/s)<br>8 GB unified RAM · macOS, custom Metal + NEON engine + OpenAI API</sub><br><br>
-Decode: Inkling-2-Mini (26.4B) at <b>17.3–18.8 tok/s</b> (90–94% top-1; <b>20.6–22.2 tok/s</b> fast/spec)<br>
-Prefill: <b>129.6–130.9 tok/s</b> Hybrid (<b>-71%</b> SSD I/O, <b>139.0 tok/s</b> peak), live <code>ink-server</code> + LibreChat (LaTeX, Python plots &amp; Web MCP)<br><br>
+<sub>Apple M1, 8-core CPU (4P+4E) + AMX + 8-core GPU (68.25 GB/s)<br>8 GB unified RAM · macOS, custom Metal + NEON + AMX engine + OpenAI API</sub><br><br>
+Decode: Inkling-2-Mini (26.4B) at <b>17.3–18.8 tok/s</b> (<b>17.6 tok/s</b> @ 16K ctx via <code>Q8_0</code> KV; <b>20.6–22.2 tok/s</b> fast/spec)<br>
+Prefill: <b>121–130.9 tok/s</b> Hybrid + <b>AMX + MTLIO</b> (<b>-71%</b> SSD I/O, <b>139.0 tok/s</b> peak), live <code>ink-server</code> + LibreChat (LaTeX, Python plots &amp; Web MCP)<br><br>
 <a href="inkling-metal/README.md">Full results →</a>
 </td>
 </tr>
