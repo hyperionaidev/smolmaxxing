@@ -290,9 +290,13 @@ struct Engine::Impl {
     std::vector<id<MTLBuffer>> kc, vc, ks, vs;
     bool kv_q8 = !getenv("INK_KV_Q8") || atoi(getenv("INK_KV_Q8")) != 0;
     bool use_mtlio = !getenv("INK_MTLIO") || atoi(getenv("INK_MTLIO")) != 0;
+    bool use_mtlio_event = !getenv("INK_MTLIO_EVENT") || atoi(getenv("INK_MTLIO_EVENT")) != 0;
     id<MTLIOCommandQueue> mtl_io_q = nil;
     id<MTLIOFileHandle>   mtl_io_f = nil;
+    id<MTLSharedEvent>    ev_io    = nil;
+    uint64_t              ev_io_seq = 0;
     int amx_pf_experts = getenv("INK_AMX_PF_EXPERTS") ? std::max(0, atoi(getenv("INK_AMX_PF_EXPERTS"))) : 3;
+    float amx_pf_frac  = getenv("INK_AMX_PF_FRAC") ? std::max(0.0f, std::min(0.6f, (float) atof(getenv("INK_AMX_PF_FRAC")))) : 0.20f;
     std::vector<float> amx_w_gu, amx_w_dn, amx_x, amx_gu, amx_h;
     id<MTLBuffer> hist = nil;
     int n_past = 0;
@@ -2322,8 +2326,10 @@ struct Engine::Impl {
         memset(b_y_d.contents, 0, b_y_d.length);
         ev_gpu = [dev newSharedEvent];
         ev_cpu = [dev newSharedEvent];
+        ev_io  = [dev newSharedEvent];
         ev_gpu.signaledValue = 0;
         ev_cpu.signaledValue = 0;
+        ev_io.signaledValue  = 0;
         {
             size_t max_gu = 0, max_dn = 0;
             for (const auto & gr : groups) { max_gu = std::max(max_gu, gr.gu_bytes); max_dn = std::max(max_dn, gr.dn_bytes); }
@@ -2962,7 +2968,10 @@ struct Engine::Impl {
 
     // prefill: experts ex[0..n) (ascending). Cached experts stay where they are; misses go to consecutive free slots
     // from a rotating pointer, so runs of consecutive missing ids become big sequential reads.
-    void fetch_contig(int il, const int * ex, int n, int32_t * slots, const std::vector<int> * extra_pins = nullptr) {
+    void fetch_contig(int il, const int * ex, int n, int32_t * slots, const std::vector<int> * extra_pins = nullptr,
+                      uint64_t * out_io_ev = nullptr, id<MTLIOCommandBuffer> * out_iocb = nullptr) {
+        if (out_io_ev) *out_io_ev = 0;
+        if (out_iocb)  *out_iocb  = nil;
         if (prefill_pf_cnt.load() > 0) {
             const double tw = now_s();
             io.wait(&prefill_pf_cnt);
@@ -3069,9 +3078,17 @@ struct Engine::Impl {
                         [iocb loadBuffer:mj.buf offset:mj.dst_off size:mj.len
                             sourceHandle:mtl_io_f sourceHandleOffset:mj.off];
                     }
-                    [iocb commit];
-                    [iocb waitUntilCompleted];
-                    if (iocb.status != MTLIOStatusComplete) { fprintf(stderr, "ink: MTLIO expert read failed\n"); abort(); }
+                    if (use_mtlio_event && out_io_ev && ev_io) {
+                        const uint64_t seq = ++ev_io_seq;
+                        [iocb signalEvent:ev_io value:seq];
+                        [iocb commit];
+                        *out_io_ev = seq;
+                        if (out_iocb) *out_iocb = iocb;
+                    } else {
+                        [iocb commit];
+                        [iocb waitUntilCompleted];
+                        if (iocb.status != MTLIOStatusComplete) { fprintf(stderr, "ink: MTLIO expert read failed\n"); abort(); }
+                    }
                 }
             }
         } else {
@@ -5043,26 +5060,50 @@ struct Engine::Impl {
             for (size_t c0 = 0; c0 < uniq.size(); c0 += cap) {
                 const int n = (int) std::min<size_t>(cap, uniq.size() - c0);
                 std::vector<int32_t> slots(n);
+                uint64_t io_ev_wait = 0;
+                id<MTLIOCommandBuffer> io_cb_wait = nil;
                 if (c0 > 0 && !do_pipe) { end_wait(); tile_cursor = 0; }
-                if (seq_prefill) fetch_contig(ip, uniq.data() + c0, n, slots.data(), do_pipe ? &layer_pins : nullptr);
+                if (seq_prefill) fetch_contig(ip, uniq.data() + c0, n, slots.data(), do_pipe ? &layer_pins : nullptr, &io_ev_wait, &io_cb_wait);
                 else             fetch(ip, uniq.data() + c0, n, slots.data());
                 if (do_pipe || uniq.size() <= (size_t) gr.n_slots) layer_pins.insert(layer_pins.end(), slots.begin(), slots.end());
                 if (c0 > 0) begin();
+                if (io_ev_wait > 0 && ev_io) {
+                    // Hardware GPU wait on MTLIOCommandQueue: ink_gather + CPU mm() encoding overlap with NVMe DMA!
+                    if (enc) { [enc endEncoding]; enc = nil; }
+                    [cb encodeWaitForEvent:ev_io value:io_ev_wait];
+                    enc = use_concurrent ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                         : [cb computeCommandEncoder];
+                }
 
                 // Optional Apple AMX (Accelerate cblas_sgemm) parallel prefill offload:
                 // run top-ne experts on 4 P-cores + AMX concurrently while GPU computes the rest!
                 std::vector<int> amx_list;
                 std::vector<char> is_amx(n, 0);
-                if (amx_pf_experts > 0 && T >= 64 && !do_pipe && !calib && !dump && !prof &&
+                if ((amx_pf_experts > 0 || amx_pf_frac > 0.0f) && T >= 32 && !do_pipe && !calib && !dump && !prof &&
                     !use_grp_gu && !use_grp_dn && c0 == 0 && (size_t) n == uniq.size()) {
                     std::vector<int> ord(n);
                     std::iota(ord.begin(), ord.end(), 0);
                     std::sort(ord.begin(), ord.end(), [&](int a, int b) { return by[uniq[a]].size() > by[uniq[b]].size(); });
-                    const int max_amx = std::min(amx_pf_experts, n / 2);
-                    for (int k = 0; k < max_amx; ++k) {
-                        if ((int) by[uniq[ord[k]]].size() >= 16) {
+                    if (amx_pf_frac > 0.0f) {
+                        size_t tot_rows = 0;
+                        for (int i = 0; i < n; ++i) tot_rows += by[uniq[i]].size();
+                        const size_t target_rows = (size_t) ((double) tot_rows * (double) amx_pf_frac);
+                        const int max_amx = std::min(8, n / 2);
+                        size_t cur_rows = 0;
+                        for (int k = 0; k < max_amx && cur_rows < target_rows; ++k) {
+                            const size_t ne_k = by[uniq[ord[k]]].size();
+                            if (ne_k < 16) break;
                             is_amx[ord[k]] = 1;
                             amx_list.push_back(ord[k]);
+                            cur_rows += ne_k;
+                        }
+                    } else if (T >= 64) {
+                        const int max_amx = std::min(amx_pf_experts, n / 2);
+                        for (int k = 0; k < max_amx; ++k) {
+                            if ((int) by[uniq[ord[k]]].size() >= 16) {
+                                is_amx[ord[k]] = 1;
+                                amx_list.push_back(ord[k]);
+                            }
                         }
                     }
                 }
@@ -5130,6 +5171,12 @@ struct Engine::Impl {
                 if (!amx_list.empty()) {
                     // Kick GPU asynchronously and run AMX experts in parallel on 4 P-cores + AMX!
                     commit_async();
+                    if (io_cb_wait) {
+                        if (@available(macOS 13.0, *)) {
+                            [io_cb_wait waitUntilCompleted];
+                            if (io_cb_wait.status != MTLIOStatusComplete) { fprintf(stderr, "ink: MTLIO expert read failed\n"); abort(); }
+                        }
+                    }
                     if (amx_w_gu.size() < (size_t) 2 * N_FF * N_EMBD) amx_w_gu.resize((size_t) 2 * N_FF * N_EMBD);
                     if (amx_w_dn.size() < (size_t) N_EMBD * N_FF)     amx_w_dn.resize((size_t) N_EMBD * N_FF);
                     const auto gu_to_f = ggml_get_type_traits(gr.gu_type)->to_float;
