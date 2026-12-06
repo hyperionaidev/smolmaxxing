@@ -9,7 +9,7 @@
 
 **Run the biggest language model you can on the smallest hardware you own.**
 
-TV boxes, old phones and tablets, single-board computers and routers all have a CPU, some RAM and flash storage that sit idle most of the day. smolmaxxing finds the biggest model each of them can really run, then pushes it further with custom kernels, careful memory use and weights streamed from flash. Every number in this repo was measured on the device itself.
+TV boxes, old phones and tablets, single-board computers and routers all have a CPU, some RAM and flash storage that sit idle most of the day. **smolmaxxing** is a patched [llama.cpp](https://github.com/ggml-org/llama.cpp) that finds the biggest model each of them can really run, then pushes it further with custom kernels, careful memory use and weights streamed from flash. Every number in this repo was measured on the device itself.
 
 ## Nine devices so far
 
@@ -127,7 +127,7 @@ More devices (single-board computers, routers, more phones) are coming. The tech
 
 ## How it works
 
-Most of the devices run on a patch over [llama.cpp](https://github.com/ggml-org/llama.cpp), while the 8 GB Apple M1 uses our standalone heterogeneous Objective-C++/Metal + ARM64 NEON/SDOT + Apple AMX engine hosted in [**hyperionaidev/smol-metal**](https://github.com/hyperionaidev/smol-metal) (legacy `inkling-metal` archived at [`legacy/inkling-metal/`](https://github.com/hyperionaidev/smol-metal/tree/main/legacy/inkling-metal)) across all 8 CPU cores and 8 GPU cores. The main ideas:
+Every device in this repo runs on a patch over [llama.cpp](https://github.com/ggml-org/llama.cpp). The main ideas:
 
 - **Kernels built for the chip.** A 1-bit lookup-table kernel, repacked 2-bit and ternary formats for the Cortex-A55, and versions of them for the A7, which has no dot-product instructions.
 - **Less RAM per model.** Most of a small model's vocabulary is rarely used, so we drop those output rows. On the TV, a "headless" mode also stops the launcher and Google services while a model runs.
