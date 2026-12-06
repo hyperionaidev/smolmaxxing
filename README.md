@@ -13,55 +13,60 @@ TV boxes, old phones and tablets, single-board computers and routers all have a 
 
 ## Nine devices so far
 
+### 📺 TV Boxes
+
 <table>
 <tr>
-<td valign="top" width="33%">
+<td valign="top" width="50%">
 <b>📺 Xiaomi TV Box S (3rd Gen)</b><br>
 <sub>Amlogic S7D, 4× Cortex-A55<br>1.9 GB RAM (about 1 GB usable) · Android 14, no root</sub><br><br>
 Everyday: Qwen3.5-2B at <b>7.7 tok/s</b><br>
 Biggest: Ling-mini-2.0, 16B, at <b>5.1 tok/s</b><br><br>
 <a href="docs/tv-box.md">Full results →</a>
 </td>
-<td valign="top" width="33%">
-<b>📱 iPad Air (2013)</b><br>
-<sub>Apple A7, 2 cores<br>1 GB RAM (about 700 MB usable) · iOS 12.5.7, jailbroken</sub><br><br>
-Everyday: Bonsai-1.7B (1-bit) at <b>24-26 tok/s</b><br>
-Biggest: Ling-mini-2.0, 16B, at <b>2.6-4.5 tok/s</b><br><br>
-<a href="ipad-air/README.md">Full results →</a>
-</td>
-<td valign="top" width="33%">
-<b>📲 OnePlus Nord CE 2 (2022)</b><br>
-<sub>MediaTek Dimensity 900, 2× Cortex-A78 + 6× A55<br>7.4 GB RAM (about 3 GB free) · Android 13, no root</sub><br><br>
-Everyday: Qwen3.6-35B-A3B at <b>4.9-5.7 tok/s</b><br>
-Biggest: Qwen3-Next-80B-A3B at <b>2.6-3.1 tok/s</b><br><br>
-<a href="docs/phone.md">Full results →</a>
-</td>
-</tr>
-<tr>
-<td valign="top" width="33%">
+<td valign="top" width="50%">
 <b>📺 BuzzTV XR4500</b><br>
 <sub>Amlogic SM1 (S905X3 class), 4× Cortex-A55, 32-bit<br>2 GB RAM (about 1.3 GB free) · Android 9 (32-bit), no root</sub><br><br>
 Everyday: Qwen3-0.6B (Q8_0) at <b>1.7 tok/s</b><br>
 Biggest: Qwen3.5-2B at <b>0.4 tok/s</b><br><br>
 <a href="docs/buzztv-xr4500.md">Full results →</a>
 </td>
-<td valign="top" width="33%">
+</tr>
+</table>
+
+### 📱 Tablets & E-Readers
+
+<table>
+<tr>
+<td valign="top" width="50%">
+<b>📱 iPad Air (2013)</b><br>
+<sub>Apple A7, 2 cores<br>1 GB RAM (about 700 MB usable) · iOS 12.5.7, jailbroken</sub><br><br>
+Everyday: Bonsai-1.7B (1-bit) at <b>24-26 tok/s</b><br>
+Biggest: Ling-mini-2.0, 16B, at <b>2.6-4.5 tok/s</b><br><br>
+<a href="ipad-air/README.md">Full results →</a>
+</td>
+<td valign="top" width="50%">
 <b>📖 Kindle Paperwhite 3 (2015)</b><br>
 <sub>NXP i.MX6 SoloLite, 1× Cortex-A9, 32-bit<br>512 MB RAM (about 440 MB free) · Jailbroken, own Alpine Linux userspace</sub><br><br>
 Everyday: SmolLM2-135M at <b>1.7 tok/s</b><br>
 Biggest: Bonsai-4B (1-bit) at <b>0.03 tok/s</b>, from flash<br><br>
 <a href="docs/kindle.md">Full results →</a>
 </td>
-<td valign="top" width="33%">
-<b>📲 Realme 5 Pro (2019)</b><br>
-<sub>Snapdragon 710, 2× Kryo 360 (A76-class) + 6× A55, no dotprod<br>6 GB RAM (about 3.3 GB free) · Android 10, no root</sub><br><br>
-Everyday: Qwen3-0.6B (Q8_0) at <b>14.6 tok/s</b><br>
-Biggest: Qwen3-1.7B (Q8_0) at <b>5.7 tok/s</b><br><br>
-<a href="docs/realme-5pro.md">Full results →</a>
-</td>
 </tr>
+</table>
+
+### 📲 Phones
+
+<table>
 <tr>
-<td valign="top" width="33%">
+<td valign="top" width="50%">
+<b>📲 OnePlus Nord CE 2 (2022)</b><br>
+<sub>MediaTek Dimensity 900, 2× Cortex-A78 + 6× A55<br>7.4 GB RAM (about 3 GB free) · Android 13, no root</sub><br><br>
+Everyday: Qwen3.6-35B-A3B at <b>4.9-5.7 tok/s</b><br>
+Biggest: Qwen3-Next-80B-A3B at <b>2.6-3.1 tok/s</b><br><br>
+<a href="docs/phone.md">Full results →</a>
+</td>
+<td valign="top" width="50%">
 <b>📲 Samsung Galaxy S24 Ultra (2024)</b><br>
 <sub>Snapdragon 8 Gen 3, 1× Cortex-X4 + 5× A720 + 2× A520<br>12 GB RAM, 3.0 GB RSS for server + model · Android 17</sub><br><br>
 Everyday: Qwen3.6-35B-A3B at <b>12-16 tok/s</b><br>
@@ -69,7 +74,9 @@ Biggest: the same 35B MoE, from the phone GGUF (12.3 GB)<br><br>
 <a href="https://github.com/hyperionaidev/smolmaxxing/issues/13">Submission →</a> · <a href="https://github.com/drqebas-crypto/phone-giant">setup scripts</a><br>
 <sub>Submitted by <a href="https://github.com/drqebas-crypto">drqebas-crypto</a></sub>
 </td>
-<td valign="top" width="33%">
+</tr>
+<tr>
+<td valign="top" width="50%">
 <b>📲 Infinix GT 20 Pro (2024)</b><br>
 <sub>MediaTek Dimensity 8200 Ultimate, 1× Cortex-A78 + 3× A78 + 4× A55<br>8 GB RAM · XOS 16.3.0</sub><br><br>
 Everyday: Qwen3.6-35B-A3B at <b>3.1 tok/s</b><br>
@@ -77,7 +84,21 @@ Biggest: the same 35B MoE, from the phone GGUF (no log yet)<br><br>
 <a href="https://github.com/hyperionaidev/smolmaxxing/issues/14">Submission →</a><br>
 <sub>Submitted by <a href="https://github.com/kouunbliss319">kouunbliss319</a></sub>
 </td>
-<td valign="top" width="33%">
+<td valign="top" width="50%">
+<b>📲 Realme 5 Pro (2019)</b><br>
+<sub>Snapdragon 710, 2× Kryo 360 (A76-class) + 6× A55, no dotprod<br>6 GB RAM (about 3.3 GB free) · Android 10, no root</sub><br><br>
+Everyday: Qwen3-0.6B (Q8_0) at <b>14.6 tok/s</b><br>
+Biggest: Qwen3-1.7B (Q8_0) at <b>5.7 tok/s</b><br><br>
+<a href="docs/realme-5pro.md">Full results →</a>
+</td>
+</tr>
+</table>
+
+### 💻 Laptops
+
+<table>
+<tr>
+<td valign="top" width="100%">
 <b>💻 MacBook Pro (M1, 2020)</b><br>
 <sub>Apple M1, 8-core CPU (4P+4E) + AMX + 8-core GPU (68.25 GB/s)<br>8 GB unified RAM · macOS, custom Metal + NEON + AMX engine + OpenAI API</sub><br><br>
 Decode: Qwen4-35B-A3B at <b>21.08 tok/s</b> · Inkling-2-Mini (26.4B) at <b>17.3–18.8 tok/s</b> (<b>18.0 tok/s</b> @ 16K ctx via <code>Q8_0</code> KV; <b>20.6–22.2 tok/s</b> fast/spec)<br>
